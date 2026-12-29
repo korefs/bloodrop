@@ -7,7 +7,7 @@ struct Services {
     google_page: str = "https://accounts.google.com/o/oauth2/v2/auth"
     google_token: str = "https://oauth2.googleapis.com/token"
     google_api: str = "https://www.googleapis.com"
-    releases: str = "https://api.github.com/repos/korefs/fastdrop/releases/latest"
+    releases: str = "https://api.github.com/repos/korefs/bloodrop/releases/latest"
 }
 
 const SIGN_IN_MS: u64 = 180000
@@ -230,6 +230,8 @@ fn find_update(at: Services) -> Option<str> needs { WinHttp, std.sys.Fs } fails 
     let r = exchange(release_request(at.releases), { _ => true })?
     // GitHub answers this way after a repository changes its name.
     if r.status >= 301 && r.status <= 308 && r.location.starts_with("https://api.github.com/") { r = exchange(release_request(r.location), { _ => true })? }
+    // Nothing was released yet.
+    if r.status == 404 { return .None }
     if !r.ok() { fail HttpError { message: "Não foi possível verificar atualizações." } }
     let tag = read_json<Release>(r)?.tag_name
     if bloodrop.core.is_newer(tag, VERSION) { .Some(tag) } else { .None }

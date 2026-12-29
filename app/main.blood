@@ -4,7 +4,7 @@ namespace bloodrop.app
 @derive(Copy, Eq)
 enum Win { Panel }
 
-const RELEASES_PAGE: str = "https://github.com/korefs/fastdrop/releases/latest"
+const RELEASES_PAGE: str = "https://github.com/korefs/bloodrop/releases/latest"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
     provide { ui.WindowHost, WinHttp, Rtc, RtcCallbacks, Memory, Native, HookSymbol, Exit } {
