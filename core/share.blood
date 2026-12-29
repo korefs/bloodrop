@@ -2,7 +2,7 @@
 namespace bloodrop.core
 
 /// Page that receives the files. Point a domain at the receiver before changing it.
-pub const RECEIVER_URL: str = "https://fdrop.kore.rest/receiver"
+pub const RECEIVER_URL: str = "https://bdrop.kore.rest/receiver"
 
 /// Both sides use only these trackers. `receiver/web/_headers` must allow the same hosts.
 pub const TRACKERS: [str; 2] = ["wss://tracker.openwebtorrent.com", "wss://tracker.webtorrent.dev"]

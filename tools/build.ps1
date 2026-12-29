@@ -30,5 +30,7 @@ try {
         New-Item -ItemType Directory -Force 'build\receiver' | Out-Null
         Invoke-Blood @('build', 'receiver', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--release', '-o', 'build/receiver/receiver.wasm')
         Copy-Item 'receiver\web\*' 'build\receiver'
+        # Workers serves receiver.html at /receiver, preserving the link fragment.
+        Copy-Item 'receiver\web\index.html' 'build\receiver\receiver.html'
     }
 } finally { Pop-Location }

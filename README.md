@@ -18,7 +18,7 @@ The app runs on **64-bit Windows 10 and 11**. The recipient can use any system w
 
 Both the app and the download page support **English, Português (Brasil), Español and 简体中文**. The app follows Windows and the download page follows your browser. Both default to English if your language is unavailable. Choose **Settings → Language** in the app or use the menu at the top of the download page. Each side remembers its own choice.
 
-There are no published builds yet. To try it, [build it yourself](#development).
+[Download Bloodrop for Windows x64](https://github.com/korefs/bloodrop/releases/latest/download/Bloodrop-windows-x64.zip) or [build it yourself](#development). Extract the entire ZIP and run `Bloodrop.exe`. Keep `datachannel.dll` next to it.
 
 ## Share a file
 
@@ -129,20 +129,19 @@ The app uses [libdatachannel](https://github.com/paullouisageneau/libdatachannel
 python -m http.server 5174 --directory build\receiver
 ```
 
-Share a file and, in the copied link, replace `https://fdrop.kore.rest/receiver` with `http://localhost:5174/`, keeping `#magnet=…`. This still uses the public trackers.
+Share a file and, in the copied link, replace `https://bdrop.kore.rest/receiver` with `http://localhost:5174/`, keeping `#magnet=…`. This still uses the public trackers.
 
 <details>
-<summary><strong>Publish the receiver on Cloudflare Pages</strong></summary>
+<summary><strong>Publish the receiver on Cloudflare Workers</strong></summary>
 
-The receiver is built on Windows, so publish the finished folder to the `fastdrop` Pages project:
+Build the receiver on Windows and deploy only the static files in `build\receiver` to the `bloodrop` Worker.
 
 ```powershell
-npx wrangler pages deploy build\receiver --project-name fastdrop
+.\tools\build.ps1 receiver
+npx wrangler deploy --name bloodrop --assets build\receiver --domain bdrop.kore.rest --compatibility-date 2026-12-01
 ```
 
-Turn off automatic deployments for the project. Its old build command, `npm run build:receiver`, no longer exists.
-
-To use another domain, add it under **Custom domains**, change `RECEIVER_URL` in [`core/share.blood`](core/share.blood) and rebuild the app. If you change the trackers, also update the security policy in [`receiver/web/_headers`](receiver/web/_headers).
+The build includes `receiver.html` so the download page is available at `/receiver`. To use another domain, change both `--domain` and `RECEIVER_URL` in [`core/share.blood`](core/share.blood) and rebuild the app. If you change the trackers, also update the security policy in [`receiver/web/_headers`](receiver/web/_headers).
 
 </details>
 

@@ -43,6 +43,7 @@ jobs:
           blood check; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           blood test core --engine native; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           blood test app --engine native; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test tools/languages.test.mjs; if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - run: tools/build.ps1
         shell: pwsh
@@ -72,6 +73,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
+            exit 0
+          fi
           zip -r Bloodrop-windows-x64.zip Bloodrop
           sha256sum Bloodrop-windows-x64.zip > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" Bloodrop-windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "Bloodrop $GITHUB_REF_NAME" --generate-notes
