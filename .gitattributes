@@ -1,3 +1,2 @@
-# GitHub does not know Blood yet: show it as C, and leave everything else out of the language bar.
 * -linguist-detectable
 *.blood linguist-detectable linguist-language=C
