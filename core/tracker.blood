@@ -1,0 +1,104 @@
+/// WebTorrent tracker messages: JSON over WebSocket that introduces peers to each other.
+/// Hashes and identifiers travel as "binary strings", one character for each byte.
+namespace bloodrop.core
+
+@derive(std.Json)
+struct Sdp { @std.Json(rename: "type") kind: str, sdp: str }
+
+@derive(std.Json)
+struct OfferJson { offer: Sdp, offer_id: str }
+
+@derive(std.Json)
+struct AnnounceJson {
+    action: str = "announce"
+    info_hash: str
+    peer_id: str
+    numwant: u64
+    uploaded: u64
+    downloaded: u64
+    left: u64
+    @std.Json(omit_empty: true) event: str
+    offers: Vec<OfferJson>
+}
+
+@derive(std.Json)
+struct AnswerJson {
+    action: str = "announce"
+    info_hash: str
+    peer_id: str
+    to_peer_id: str
+    offer_id: str
+    answer: Sdp
+}
+
+pub struct Offer { pub id: Vec<u8>, pub sdp: str }
+
+/// What this side has moved so far. A sender has nothing `left`.
+@derive(Copy)
+pub struct Totals { pub uploaded: u64 = 0, pub downloaded: u64 = 0, pub left: u64 = 0 }
+
+@derive(Eq)
+pub enum Incoming {
+    /// Another peer wants to connect to us. The identifiers go back unchanged in the answer.
+    Offer { peer: str, offer_id: str, sdp: str }
+    Answer { peer: str, offer_id: Vec<u8>, sdp: str }
+    /// Seconds until the tracker expects another announce.
+    Interval { seconds: u64 }
+    Refused { reason: str }
+    Ignored
+}
+
+fn binary_text(bytes: [u8]) -> str {
+    let s = ""
+    for b in bytes { s.push_scalar(b.to_u32()) }
+    s
+}
+
+fn text_binary(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let u: u32 = c
+        if u > 255 { return .None }
+        out.push(u.to_u8())
+    }
+    .Some(move out)
+}
+
+/// `event` is "started", "completed", "stopped" or empty for a periodic announce.
+pub fn announce(hash: [u8], peer_id: [u8], event: str, totals: Totals, offers: [Offer]) -> str {
+    let list: Vec<OfferJson> = []
+    for o in offers {
+        list.push(OfferJson { offer: Sdp { kind: "offer", sdp: o.sdp.clone() }, offer_id: binary_text(o.id) })
+    }
+    std.json.encode(AnnounceJson {
+        info_hash: binary_text(hash), peer_id: binary_text(peer_id), numwant: offers.len()
+        uploaded: totals.uploaded, downloaded: totals.downloaded, left: totals.left
+        event: event.clone(), offers: move list
+    })
+}
+
+pub fn answer(hash: [u8], peer_id: [u8], to_peer: str, offer_id: str, sdp: str) -> str {
+    std.json.encode(AnswerJson {
+        info_hash: binary_text(hash), peer_id: binary_text(peer_id), to_peer_id: to_peer.clone()
+        offer_id: offer_id.clone(), answer: Sdp { kind: "answer", sdp: sdp.clone() }
+    })
+}
+
+/// Reads a tracker message. Anything unexpected or about another file is ignored.
+pub fn parse_tracker(text: [u8], hash: [u8]) -> Incoming {
+    try { parse_fields(std.json.Cursor.new(text), hash)? } catch { std.json.Bad { .. } => .Ignored }
+}
+
+fn parse_fields(c: std.json.Cursor, hash: [u8]) -> Incoming fails { std.json.Bad } {
+    if c.opt_str("failure reason")? is .Some(reason) { return .Refused { reason: reason.clone() } }
+    let id = text_binary(c.str_or("info_hash", "")?) ?? []
+    if !std.slice.eq(id, hash) { return .Ignored }
+    let peer = c.str_or("peer_id", "")?
+    let offer_id = c.str_or("offer_id", "")?
+    if c.opt_field("offer")? is .Some(o) { return .Offer { peer, offer_id, sdp: o.field("sdp")?.as_str()? } }
+    if c.opt_field("answer")? is .Some(a) {
+        return .Answer { peer, offer_id: text_binary(offer_id) ?? [], sdp: a.field("sdp")?.as_str()? }
+    }
+    let seconds = c.opt_u64("interval")? ?? 0
+    if seconds > 0 { .Interval { seconds } } else { .Ignored }
+}

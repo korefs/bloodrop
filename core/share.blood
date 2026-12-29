@@ -1,0 +1,114 @@
+/// Share links: a magnet kept in the URL fragment, which browsers never send over HTTP.
+namespace bloodrop.core
+
+/// Page that receives the files. Point a domain at the receiver before changing it.
+pub const RECEIVER_URL: str = "https://fdrop.kore.rest/receiver"
+
+/// Both sides use only these trackers. `receiver/web/_headers` must allow the same hosts.
+pub const TRACKERS: [str; 2] = ["wss://tracker.openwebtorrent.com", "wss://tracker.webtorrent.dev"]
+
+const MAX_MAGNET: u64 = 8192
+const BTIH: str = "urn:btih:"
+
+/// What a link identifies. It never carries web seeds, peer addresses or tracker URLs.
+@derive(Eq)
+pub struct Share {
+    pub name: str
+    pub hash: Vec<u8>
+}
+
+fn magnet_for(hash: [u8], name: str) -> str {
+    let m = "magnet:?xt=$BTIH"
+    for b in hash { push_hex(mut m, b) }
+    m.push("&dn=")
+    std.url.encode_component(mut m, name)
+    for t in TRACKERS {
+        m.push("&tr=")
+        std.url.encode_component(mut m, t)
+    }
+    m
+}
+
+fn push_hex(mut s: str, b: u8) {
+    s.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()) & 127)
+    s.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()) & 127)
+}
+
+pub fn share_link(hash: [u8], name: str) -> str {
+    let link = "$RECEIVER_URL#magnet="
+    std.url.encode_component(mut link, magnet_for(hash, name))
+    link
+}
+
+/// Reads a link, accepting the legacy `?magnet=` form too. Refuses ambiguous or malformed hashes.
+pub fn parse_share(url: str) -> Option<Share> {
+    let (head, fragment) = split_at(url, "#")
+    let (_, query) = split_at(head, "?")
+    let magnet = param(fragment, "magnet") ?? (param(query, "magnet") ?? "")
+    if !magnet.starts_with("magnet:?") || magnet.len() > MAX_MAGNET { return .None }
+    parse_magnet(magnet["magnet:?".len()..])
+}
+
+fn parse_magnet(query: str) -> Option<Share> {
+    let at: u64 = 0
+    let name = ""
+    let ids: Vec<str> = []
+    while at < query.len() {
+        let p = std.url.next_param(query, mut at) catch {
+            NotFound {} => break,
+            std.Malformed { .. } => return .None,
+        }
+        if p.key == "xt" { ids.push(p.value.clone()) }
+        if p.key == "dn" && name.is_empty() { name = p.value.clone() }
+    }
+    if ids.len() != 1 || !ids[0].starts_with(BTIH) || ids[0].len() != BTIH.len() + 40 { return .None }
+    let hash = std.text.from_hex(ids[0][BTIH.len()..]) catch { std.Malformed { .. } => return .None }
+    .Some(Share { name: safe_name(name), hash })
+}
+
+/// A file name to display and save: no path separators or control characters, at most 255 bytes.
+pub fn safe_name(raw: str) -> str {
+    let name = ""
+    for c in raw.chars() {
+        let u: u32 = c
+        if name.len() >= 251 { break }
+        if u < 32 || u == 127 { continue }
+        if u == '/' || u == '\\' { name.push("_") } else { name.push_scalar(u) }
+    }
+    let name = name.trim()
+    if name.is_empty() || name == "." || name == ".." { "Arquivo compartilhado" } else { name }
+}
+
+fn split_at(s: str, sep: str) -> (str, str) {
+    let p = std.text.split_once(s, sep) catch { NotFound {} => return (s.clone(), "") }
+    (p.before.clone(), p.after.clone())
+}
+
+fn param(query: str, key: str) -> Option<str> {
+    let v = std.url.query_param(query, key) catch {
+        NotFound {} => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(v)
+}
+
+/// A size as Brazilian Portuguese writes it: `1,5 MB`.
+pub fn size_text(value: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let scale: u64 = 1
+    while unit < 4 && value / scale >= 1024 {
+        scale *= 1024
+        unit += 1
+    }
+    let whole = value / scale
+    let tenths = ((value % scale) * 10 + scale / 2) / scale
+    if tenths == 10 { whole += 1; tenths = 0 }
+    let s = if whole >= 1000 { "${whole / 1000}.${pad3(whole % 1000)}" } else { "$whole" }
+    if tenths > 0 { s.push(",$tenths") }
+    "$s ${units[unit]}"
+}
+
+fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}

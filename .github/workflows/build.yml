@@ -1,0 +1,77 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.ps1 -OutFile $installer
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash
+          if ($hash -ne '1c80c4dfb0140b60b75ca2821d3651321e045806b4325b7913be9db40be9d156') { throw "Unexpected installer: $hash" }
+          pwsh -NoProfile -File $installer -Version 0.0.26 -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - name: Keep the WebRTC library
+        uses: actions/cache@v4
+        with:
+          path: app/vendor
+          key: vendor-${{ hashFiles('tools/setup.ps1') }}
+
+      - run: tools/setup.ps1
+        shell: pwsh
+
+      - name: Test
+        shell: pwsh
+        run: |
+          blood check; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test core --engine native; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test app --engine native; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - run: tools/build.ps1
+        shell: pwsh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodrop
+          path: build/bloodrop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receiver
+          path: build/receiver
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bloodrop
+          path: Bloodrop
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip -r Bloodrop-windows-x64.zip Bloodrop
+          sha256sum Bloodrop-windows-x64.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" Bloodrop-windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "Bloodrop $GITHUB_REF_NAME" --generate-notes

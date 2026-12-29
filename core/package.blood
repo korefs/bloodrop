@@ -1,0 +1,7 @@
+/// Everything the desktop app and the web receiver share: links, the BitTorrent wire protocol,
+/// tracker messages and transfer history. Pure code with no host access, so tests run a whole
+/// transfer in memory.
+Package {
+    name: "bloodrop.core"
+    caps: []
+}

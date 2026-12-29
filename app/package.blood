@@ -1,0 +1,35 @@
+/// The Bloodrop desktop app for Windows: the panel, the tray icon and the P2P engine.
+Package {
+    name: "bloodrop.app"
+    version: "2.0.0"
+    entry: "bloodrop.app.main"
+    deps: [
+        Dep { name: "bloodrop.core", caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    windows: Windows {
+        icon: "assets/bloodrop.ico"
+        product: "Bloodrop"
+        description: "Bloodrop"
+    }
+    ffi: Ffi {
+        symbols: [
+            "rtc*", "WinHttp*", "LocalAlloc", "LocalFree", "RtlMoveMemory", "ExitProcess", "bloodrop_*"
+            "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetWindowRect", "SetWindowPos"
+            "IsWindowVisible", "SetForegroundWindow", "AllowSetForegroundWindow", "SystemParametersInfoW"
+            "MonitorFromRect", "GetMonitorInfoW", "GetCursorPos", "SendMessageW", "RegisterWindowMessageW", "MessageBoxW"
+            "CreatePopupMenu", "AppendMenuW", "TrackPopupMenu", "DestroyMenu", "GetModuleHandleW", "GetModuleFileNameW"
+            "LoadImageW", "GetSystemMetrics", "Shell_NotifyIcon*", "DragAcceptFiles", "DragQueryFileW", "DragFinish"
+            "ShellExecuteW", "SetWindowSubclass", "DefSubclassProc", "OpenClipboard", "EmptyClipboard"
+            "SetClipboardData", "CloseClipboard", "GlobalAlloc", "GlobalLock", "GlobalUnlock", "GlobalFree"
+            "CreateMutexW", "WaitForSingleObject", "RegSetKeyValueW", "RegDeleteKeyValueW", "RegGetValueW"
+            "Sleep", "GetOpenFileNameW", "CryptProtectData", "CryptUnprotectData"
+        ]
+        windows: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["datachannel", "winhttp", "user32", "shell32", "comctl32", "advapi32", "crypt32", "comdlg32"]
+            ld_flags: ["-Wl,/DELAYLOAD:datachannel.dll", "-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

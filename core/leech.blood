@@ -1,0 +1,293 @@
+/// The receiving side: fetches metadata, schedules blocks across peers and verifies every piece
+/// against the link before handing it over for storage.
+namespace bloodrop.core
+
+/// Blocks requested ahead from each peer: 1 MB keeps fast connections busy.
+const WINDOW: u64 = 64
+/// Pieces being assembled at once, which bounds memory.
+const MAX_ACTIVE: u64 = 12
+const MAX_METADATA: u64 = 16777216
+const MAX_BAD: u64 = 6
+const PEER_TIMEOUT_MS: u64 = 20000
+
+const FREE: u8 = 0
+const ASKED: u8 = 1
+const GOT: u8 = 2
+
+struct Active {
+    index: u64
+    data: Vec<u8>
+    blocks: Vec<u8>
+    left: u64
+}
+
+struct LeechPeer {
+    id: u64
+    dec: Decoder = Decoder {}
+    out: std.bytes.Bytes
+    ext: u8 = 0
+    meta_size: u64 = 0
+    choked: bool = true
+    bits: Vec<u8> = []
+    asked: Vec<Block> = []
+    seen_ms: u64
+}
+
+/// A verified piece, ready to be written at `index * piece_length`.
+pub struct Ready { pub index: u64, pub data: Vec<u8> }
+
+pub struct Leech {
+    hash: Vec<u8>
+    peer_id: Vec<u8>
+    peers: Vec<LeechPeer> = []
+    meta: Vec<u8> = []
+    meta_got: Vec<bool> = []
+    meta_from: Option<u64> = .None
+    info: Option<Info> = .None
+    done: Vec<bool> = []
+    done_count: u64 = 0
+    next: u64 = 0
+    active: Vec<Active> = []
+    ready: Vec<Ready> = []
+    bytes: u64 = 0
+    bad: u64 = 0
+}
+
+pub fn Leech.new(hash: [u8], peer_id: [u8]) -> Leech {
+    Leech { hash: hash.to_vec(), peer_id: peer_id.to_vec() }
+}
+
+pub fn Leech.info_view(l: Leech) -> Option<Info> { l.info.clone() }
+/// Bytes of the file received so far, verified or not.
+pub fn Leech.received(l: Leech) -> u64 { l.bytes }
+pub fn Leech.peer_count(l: Leech) -> u64 { l.peers.len() }
+pub fn Leech.is_done(l: Leech) -> bool { l.done.len() > 0 && l.done_count == l.done.len() }
+/// The source keeps sending data that does not match the link.
+pub fn Leech.is_corrupt(l: Leech) -> bool { l.bad >= MAX_BAD }
+
+fn Leech.find(l: Leech, id: u64) -> Option<u64> {
+    for i in 0..l.peers.len() { if l.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Leech.open(mut l: Leech, id: u64, now_ms: u64) {
+    let out = std.bytes.Bytes.new()
+    put_handshake(mut out, l.hash, l.peer_id)
+    l.peers.push(LeechPeer { id, out: move out, seen_ms: now_ms })
+}
+
+/// Forgets a peer and frees what it owed, so another one can provide it.
+pub fn Leech.close(mut l: Leech, id: u64) {
+    let .Some(p) = l.find(id) else { return }
+    for b in l.peers[p].asked { release(mut l.active, b) }
+    let _ = try l.peers.remove(p)
+    if l.meta_from == .Some(id) {
+        l.meta_from = .None
+        l.ask_metadata()
+    }
+    l.fill_all()
+}
+
+fn release(mut active: Vec<Active>, b: Block) {
+    for i in 0..active.len() {
+        if active[i].index == b.index {
+            let n = b.begin / BLOCK
+            if active[i].blocks[n] == ASKED { active[i].blocks[n] = FREE }
+        }
+    }
+}
+
+/// Handles bytes from a peer. `false` means the connection must be closed.
+pub fn Leech.feed(mut l: Leech, id: u64, bytes: [u8], now_ms: u64) -> bool {
+    let .Some(p) = l.find(id) else { return false }
+    l.peers[p].seen_ms = now_ms
+    l.peers[p].dec.feed(bytes)
+    try {
+        while l.peers[p].dec.next()? is .Some(m) { l.handle(p, move m)? }
+        l.fill(p)
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+fn Leech.handle(mut l: Leech, p: u64, move m: Message) fails { std.Malformed } {
+    match m {
+        .Handshake { hash } => {
+            if hash != l.hash { fail std.Malformed { at: 0 } }
+            put_ext_handshake(mut l.peers[p].out, 0)
+            put_simple(mut l.peers[p].out, INTERESTED)
+        }
+        .Choke => {
+            // A choking peer drops our requests, so they become available again.
+            for b in l.peers[p].asked { release(mut l.active, b) }
+            l.peers[p].asked.clear()
+            l.peers[p].choked = true
+        }
+        .Unchoke => l.peers[p].choked = false
+        .Have { index } => {
+            let at = index / 8
+            if at > MAX_FRAME { fail std.Malformed { at: 0 } }
+            while l.peers[p].bits.len() <= at { l.peers[p].bits.push(0) }
+            l.peers[p].bits[at] = l.peers[p].bits[at] | bit(index)
+        }
+        .Bitfield { bits } => l.peers[p].bits = bits.clone()
+        .Piece { index, begin, data } => l.store(p, index, begin, data)
+        .Extended { id, payload } => {
+            if id == 0 {
+                let (ext, size) = read_ext_handshake(payload)?
+                l.peers[p].ext = ext
+                l.peers[p].meta_size = size
+                l.ask_metadata()
+            } else if id == OUR_METADATA {
+                l.take_metadata(p, payload)?
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bit(index: u64) -> u8 {
+    let one: u8 = 128
+    one >> (index % 8).to_u8()
+}
+
+/// Asks one peer at a time for the whole metadata.
+fn Leech.ask_metadata(mut l: Leech) {
+    if !(l.info is .None) || !(l.meta_from is .None) { return }
+    for p in 0..l.peers.len() {
+        let size = l.peers[p].meta_size
+        if l.peers[p].ext == 0 || size == 0 || size > MAX_METADATA { continue }
+        let count = pieces_for(size, BLOCK)
+        l.meta = Vec.filled(size, 0)
+        l.meta_got = Vec.filled(count, false)
+        l.meta_from = .Some(l.peers[p].id)
+        for i in 0..count { put_metadata(mut l.peers[p].out, l.peers[p].ext, 0, i, 0, []) }
+        return
+    }
+}
+
+fn Leech.take_metadata(mut l: Leech, p: u64, payload: [u8]) fails { std.Malformed } {
+    if !(l.info is .None) || l.meta_from != .Some(l.peers[p].id) { return }
+    if ben_find_uint(payload, "msg_type")? != .Some(1) { return }
+    let piece = ben_find_uint(payload, "piece")? ?? 0
+    // The data follows the dictionary, outside bencode.
+    let at: u64 = 0
+    ben_skip(payload, mut at)?
+    let from = piece * BLOCK
+    if piece >= l.meta_got.len() || payload.len() - at != std.num.min(BLOCK, l.meta.len() - from) { fail std.Malformed { at } }
+    for i in 0..payload.len() - at { l.meta[from + i] = payload[at + i] }
+    l.meta_got[piece] = true
+    if l.meta_got.contains(false) { return }
+    let digest = std.crypto.sha1(l.meta)
+    if !std.slice.eq(digest, l.hash) { fail std.Malformed { at: 0 } }
+    let info = Info.decode(l.meta)?
+    l.done = Vec.filled(info.count(), false)
+    l.info = .Some(move info)
+    l.meta = []
+    l.fill_all()
+}
+
+fn Leech.fill_all(mut l: Leech) { for p in 0..l.peers.len() { l.fill(p) } }
+
+/// Tops up a peer's window of requests.
+fn Leech.fill(mut l: Leech, p: u64) {
+    if l.info is .None || l.peers[p].choked { return }
+    while l.peers[p].asked.len() < WINDOW {
+        let .Some(b) = l.pick(p) else { return }
+        put_block(mut l.peers[p].out, REQUEST, b)
+        l.peers[p].asked.push(b)
+    }
+}
+
+fn has(bits: [u8], index: u64) -> bool { index / 8 < bits.len() && bits[index / 8] & bit(index) != 0 }
+
+fn Leech.pick(mut l: Leech, p: u64) -> Option<Block> {
+    for a in 0..l.active.len() {
+        let index = l.active[a].index
+        if !has(l.peers[p].bits, index) { continue }
+        for n in 0..l.active[a].blocks.len() {
+            if l.active[a].blocks[n] != FREE { continue }
+            l.active[a].blocks[n] = ASKED
+            let begin = n * BLOCK
+            return .Some(Block { index, begin, length: std.num.min(BLOCK, l.active[a].data.len() - begin) })
+        }
+    }
+    if l.active.len() + l.ready.len() >= MAX_ACTIVE { return .None }
+    for index in l.next..l.done.len() {
+        if l.done[index] || !has(l.peers[p].bits, index) || l.is_active(index) { continue }
+        let size = l.size_of(index)
+        let blocks: Vec<u8> = Vec.filled(pieces_for(size, BLOCK), FREE)
+        blocks[0] = ASKED
+        l.active.push(Active { index, data: Vec.filled(size, 0), left: blocks.len(), blocks: move blocks })
+        return .Some(Block { index, begin: 0, length: std.num.min(BLOCK, size) })
+    }
+    .None
+}
+
+fn Leech.size_of(l: Leech, index: u64) -> u64 {
+    match l.info { .Some(i) => i.size_of(index), .None => 0 }
+}
+
+fn Leech.verified(l: Leech, a: u64) -> bool {
+    match l.info { .Some(i) => i.verify(l.active[a].index, l.active[a].data), .None => false }
+}
+
+fn Leech.is_active(l: Leech, index: u64) -> bool {
+    for a in l.active { if a.index == index { return true } }
+    false
+}
+
+fn Leech.store(mut l: Leech, p: u64, index: u64, begin: u64, data: [u8]) {
+    let want = Block { index, begin, length: data.len() }
+    let at = l.peers[p].asked.index_of(want) catch { NotFound {} => return }
+    let _ = try l.peers[p].asked.swap_remove(at)
+    for a in 0..l.active.len() {
+        if l.active[a].index != index { continue }
+        let n = begin / BLOCK
+        if l.active[a].blocks[n] == GOT { return }
+        l.active[a].data.copy_from_slice(begin, data, 0, data.len())
+        l.active[a].blocks[n] = GOT
+        l.active[a].left -= 1
+        l.bytes += data.len()
+        if l.active[a].left == 0 { l.finish(a) }
+        return
+    }
+}
+
+fn Leech.finish(mut l: Leech, a: u64) {
+    let size = l.active[a].data.len()
+    let index = l.active[a].index
+    if !l.verified(a) {
+        l.bad += 1
+        l.bytes -= size
+        l.active[a].left = l.active[a].blocks.len()
+        for n in 0..l.active[a].blocks.len() { l.active[a].blocks[n] = FREE }
+        return
+    }
+    l.done[index] = true
+    l.done_count += 1
+    while l.next < l.done.len() && l.done[l.next] { l.next += 1 }
+    let piece = l.active.swap_remove(a) catch { NotFound {} => return }
+    l.ready.push(Ready { index, data: move piece.data })
+}
+
+/// The next verified piece to store. Taking it makes room for more requests.
+pub fn Leech.take_ready(mut l: Leech) -> Option<Ready> {
+    let r = (try l.ready.pop()).ok()
+    if r is .Some(_) { l.fill_all() }
+    move r
+}
+
+/// Bytes waiting to be sent to a peer, leaving none behind.
+pub fn Leech.take_out(mut l: Leech, id: u64) -> std.bytes.Bytes {
+    let .Some(p) = l.find(id) else { return std.bytes.Bytes.new() }
+    std.mem.replace(mut l.peers[p].out, std.bytes.Bytes.new())
+}
+
+/// A peer that owes us data and went silent, if any. The caller closes it.
+pub fn Leech.stalled(l: Leech, now_ms: u64) -> Option<u64> {
+    for p in l.peers {
+        let waiting = p.asked.len() > 0 || l.meta_from == .Some(p.id)
+        if waiting && !l.is_done() && now_ms > p.seen_ms + PEER_TIMEOUT_MS { return .Some(p.id) }
+    }
+    .None
+}

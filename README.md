@@ -1,115 +1,150 @@
-<h1 align="center">FastDrop</h1>
+<h1 align="center">Bloodrop</h1>
 
 <p align="center">
-  <strong>Envie um arquivo pela barra de menus. A outra pessoa só precisa de um navegador.</strong><br>
-  A transferência é direta por padrão, sem conta e sem enviar uma cópia para a nuvem.
+  <strong>Envie um arquivo direto do seu computador. A outra pessoa só precisa de um navegador.</strong><br>
+  Sem conta e sem deixar uma cópia na nuvem. Escrito em <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
   <a href="#como-compartilhar">Como compartilhar</a> ·
   <a href="#quando-usar-a-nuvem">Quando usar a nuvem</a> ·
-  <a href="#desenvolvimento">Rodar localmente</a>
+  <a href="#privacidade">Privacidade</a> ·
+  <a href="#desenvolvimento">Desenvolvimento</a>
 </p>
 
-![O painel do FastDrop compartilhando Fotos de férias.zip e o navegador do destinatário com a opção Receber via P2P](docs/fastdrop-p2p.png)
+![O painel do Bloodrop compartilhando Fotos de férias.zip, ao lado do navegador do destinatário com o botão Receber via P2P](docs/bloodrop.png)
+
+O Bloodrop é o novo nome do FastDrop, reescrito do zero. O app funciona no **Windows 10 e 11 (64 bits)**. Quem recebe pode usar qualquer sistema com um navegador atual. Os testes foram feitos no Windows 11 e no Chrome.
 
 ## Como compartilhar
 
-1. **Escolha o arquivo.** Abra o FastDrop na barra de menus e arraste um arquivo para o painel ou clique em **Selecionar arquivos**. No macOS, você também pode soltar arquivos sobre o ícone do app.
-2. **Envie o link.** Clique em **Compartilhar** e depois em **Copiar link**. Cada arquivo tem um link próprio. Você pode ativar a cópia automática em **Configurações → Geral**.
-3. **Salve no destino.** Quem recebe abre o link completo, clica em **Receber via P2P** e, quando a transferência terminar, em **Salvar arquivo** antes de fechar a aba.
+1. **Escolha o arquivo.** Abra o Bloodrop pelo ícone ao lado do relógio e arraste o arquivo para o painel, ou clique em **Selecionar arquivos**.
+2. **Envie o link.** Clique em **Compartilhar** e depois em **Copiar link**. Cada envio tem um link próprio.
+3. **Receba no navegador.** Quem abre o link clica em **Receber via P2P** e, no fim, em **Salvar arquivo**.
 
 > [!IMPORTANT]
-> **Mantenha o FastDrop aberto até a outra pessoa terminar.** Você pode ocultar o painel, mas não mova nem edite o arquivo durante o envio. O app lê os dados do original conforme o navegador os solicita.
+> **Mantenha o Bloodrop aberto até a outra pessoa terminar.** Você pode fechar o painel, porque o envio continua pelo ícone da bandeja. Não mova nem edite o arquivo durante o envio.
 
 ### Se a transferência não começar
 
 | O que aparece | O que fazer |
 | --- | --- |
-| **Você precisa de um link** | Use **Copiar link** de novo e envie o endereço inteiro, incluindo `#magnet=…`. Abrir apenas [fdrop.kore.rest/receiver](https://fdrop.kore.rest/receiver) não identifica nenhum arquivo. |
-| **Sem pares** | Confirme que o destinatário clicou em **Receber via P2P**. O aviso aparece após 30 segundos sem conexão e não significa que o envio falhou. |
-| **Conexão interrompida** | Após um minuto sem progresso, o receptor oferece **Tentar novamente**. Confira se o remetente continua online. Algumas redes bloqueiam WebRTC. |
+| **Você precisa de um link** | O endereço chegou incompleto. Copie o link de novo e envie tudo, incluindo `#magnet=…`. |
+| **Sem pares** | Ninguém se conectou ainda. Confirme que a outra pessoa clicou em **Receber via P2P**. |
+| **Conexão interrompida** | Confira se o Bloodrop continua aberto e clique em **Tentar novamente**. Algumas redes bloqueiam conexões diretas. Nesse caso, use a nuvem. |
 
-O P2P não aceita arquivos vazios. Para arquivos grandes, o navegador precisa de espaço local para as partes recebidas e de memória para montar o download.
+Pastas e arquivos vazios não podem ser enviados. Para mandar uma pasta, compacte-a antes.
 
 ## Quando usar a nuvem
 
-Se você precisa desligar o computador antes que a outra pessoa baixe o arquivo, ou se a rede impede a conexão direta, clique em **Nuvem** na transferência, escolha um provedor e confirme em **Enviar cópia**.
+Use a nuvem se você precisa desligar o computador antes do download ou se a rede impede a conexão direta. Clique em **Nuvem** no arquivo, escolha o provedor e confirme em **Enviar cópia**. O Bloodrop nunca envia uma cópia sem essa confirmação.
 
-- **Se o envio der certo**, o FastDrop interrompe o P2P local, inclusive downloads em andamento. **Envie o novo link** ao destinatário. O anterior não redireciona para a nuvem.
-- **Se o envio falhar**, a sessão P2P que estava ativa continua disponível.
+- **Se der certo**, o envio direto para, e você precisa mandar o **novo link**. O anterior deixa de funcionar.
+- **Se falhar**, o envio direto continua como estava.
 
-Em **Configurações → Conexões**, você pode escolher uma **Alternativa** preferida. Isso só pré-seleciona o serviço. O FastDrop sempre pede sua confirmação antes do upload.
+Os provedores ficam em **Configurações → Conexões**:
 
 <details>
 <summary><strong>Google Drive</strong> · conectar uma conta</summary>
 
 1. No Google Cloud, ative a API do Google Drive, configure a tela de consentimento e crie um cliente OAuth do tipo **Aplicativo para computador**.
-2. Em **Conexões → Google Drive**, informe **Client ID** e **Client secret** ou defina `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` no ambiente do app.
+2. No Bloodrop, abra **Google Drive** e informe o **Client ID** e o **Client secret**. Eles também podem vir das variáveis `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET`.
 3. Clique em **Conectar Google Drive** e autorize no navegador.
 
-O FastDrop usa o escopo `drive.file` e protege a autorização com o cofre do sistema. O app pede acesso de leitura para qualquer pessoa com o link. Se a organização bloquear essa permissão, a cópia poderá ficar privada no Drive.
+O app só acessa os arquivos que ele mesmo envia (escopo `drive.file`) e libera a leitura para quem tiver o link. Sua organização pode bloquear essa liberação.
 
 </details>
 
 <details>
 <summary><strong>S3 compatível e Supabase</strong> · configurar um bucket</summary>
 
-Use um bucket dedicado com leitura pública. Informe região, nome do bucket e chaves S3 com acesso restrito a ele. Para S3 compatível, informe o endpoint HTTPS e verifique o suporte a `public-read`. Para Supabase, use o identificador do projeto. Se os arquivos forem servidos por outro domínio, preencha **URL pública base**.
+Use um bucket só para isso, com leitura pública, e chaves que só acessem esse bucket. No S3 compatível, informe o endpoint HTTPS. No Supabase, informe o identificador do projeto. Se os arquivos forem servidos por outro domínio, preencha a **URL pública base**.
 
-**Testar conexão** pode gravar e excluir um pequeno objeto. Clique em **Salvar** para guardar a configuração. As chaves S3 ficam em `~/.fastdrop/config.json` sem criptografia. Não compartilhe esse arquivo.
+**Testar conexão** grava e apaga um arquivo pequeno quando o serviço não permite uma simples consulta.
 
 </details>
 
 <details>
-<summary><strong>0x0.st</strong> · hospedagem pública sem conta</summary>
+<summary><strong>0x0.st</strong> · hospedagem pública, sem conta</summary>
 
-**Provedor Gratuito:** evite compartilhar arquivos extremamente privados. Consulte os [limites e a política de retenção do serviço](https://0x0.st/) antes de enviar uma cópia.
+Não envie nada privado por aqui. Consulte antes os [limites e o prazo de retenção do serviço](https://0x0.st/).
 
 </details>
 
-## Privacidade e acesso
+## Privacidade
 
-**Qualquer pessoa com o link pode baixar o arquivo.** Para conteúdo sensível, criptografe o arquivo antes de compartilhar e envie a senha por outro canal.
+**Qualquer pessoa com o link pode baixar o arquivo.** Para conteúdo sensível, proteja o arquivo com senha e envie a senha por outro canal.
 
-- **Caminho do arquivo:** o Cloudflare Pages entrega a interface do receptor. No modo P2P, o WebTorrent usa trackers públicos para encontrar os participantes e transfere os dados via WebRTC. Os participantes e os trackers podem conhecer seu IP.
-- **Conteúdo do link:** o nome do arquivo e o identificador da transferência ficam depois de `#magnet=`. O navegador não envia esse trecho na requisição HTTP. Links antigos com `?magnet=` podem aparecer nos registros do servidor.
-- **Fim do envio:** **Parar**, remover o item ou sair do app encerra apenas o envio local. O histórico não reabre sessões nem apaga cópias na nuvem. Outros participantes ainda podem distribuir cópias. O total de bytes enviados soma todos os pares e não confirma que alguém salvou o arquivo.
+- **Caminho do arquivo:** no envio direto, os dados vão do seu computador para o navegador por WebRTC, com criptografia no transporte. Rastreadores públicos só apresentam os dois lados.
+- **Endereço IP:** os participantes, os rastreadores e o servidor STUN usado na conexão podem ver o seu IP.
+- **Link:** o nome e o identificador do arquivo ficam depois do `#`, parte que o navegador não envia ao servidor.
+- **Fim do envio:** **Parar**, remover o arquivo da lista ou sair do app encerra o envio e invalida o link. Cópias já enviadas à nuvem continuam lá.
+- **Suas configurações:** ficam em `%USERPROFILE%\.bloodrop\config.json`. A autorização do Google é criptografada pelo Windows. **As chaves S3 e o Client secret não são**, então não compartilhe esse arquivo.
+
+## Vindo do FastDrop
+
+Na primeira abertura, o Bloodrop importa o histórico, as conexões S3 e as preferências de `~/.fastdrop/config.json`, sem alterar o arquivo original. Você só precisa conectar o Google Drive outra vez e religar **Iniciar com o Windows**, se usava. Não há versão para macOS.
+
+## Limitações
+
+- **O executável não é assinado.** O Windows pode exibir um alerta na primeira abertura. Durante o desenvolvimento, o Microsoft Defender também bloqueou uma compilação de teste depois que a opção **Iniciar com o Windows** foi ligada (`Behavior:Win32/Persistence.A!ml`). Assinar o executável é o caminho recomendado antes de distribuí-lo.
+- **As atualizações são manuais.** O app avisa quando há versão nova e abre a página de download.
+- **O Blood ainda é experimental**, principalmente no Windows. Por isso, as versões das ferramentas são fixas.
 
 ## Desenvolvimento
 
-Com **Node.js 24** e **npm**, execute na raiz desta versão do projeto:
+Você precisa de Windows, Git, CMake, Visual Studio 2022 com as ferramentas de C++, [Blood 0.0.26](https://github.com/anomalyco/blood) e LLVM (testado com a versão 23.1.7).
 
-```sh
-npm ci
-npm run dev
+```powershell
+.\tools\setup.ps1    # uma vez: compila a biblioteca WebRTC em app\vendor
+.\tools\build.ps1    # gera build\bloodrop e build\receiver
+.\build\bloodrop\Bloodrop.exe
 ```
 
-O comando inicia o Vite e o Electron. Abra o painel pelo ícone na barra de menus. Não é preciso configurar um provedor para testar o P2P.
+Para distribuir o app, envie a pasta `build\bloodrop` inteira. O `datachannel.dll` precisa ficar ao lado do executável.
 
 | Comando | Resultado |
 | --- | --- |
-| `npm test` | Verifica links, histórico, troca para a nuvem e falhas de leitura. |
-| `npx tsc --noEmit` | Verifica os tipos sem gerar arquivos. |
-| `npm run build` | Compila o app desktop em `dist/`. |
-| `npm run package:mac` | Gera o instalador `.dmg` no macOS. |
-| `npm run build:receiver` | Compila apenas o receptor web em `build/receiver/`. |
+| `blood check` | Verifica os tipos de todo o projeto. |
+| `blood test core --engine native` | Testa links, protocolo BitTorrent, assinaturas S3 e login do Google. |
+| `blood test app --engine native` | Testa as regras do painel, o histórico e a importação do FastDrop. |
+| `.\tools\build.ps1 app` | Compila só o app. |
+| `.\tools\build.ps1 receiver` | Compila só o receptor. |
 
-### Testar os dois lados localmente
+### Como o projeto se divide
 
-Em outro terminal, execute `npx vite receiver --port 5174`. Compartilhe um arquivo de teste no app e substitua **somente** `https://fdrop.kore.rest` por `http://localhost:5174` no link copiado. Preserve `/receiver#magnet=…`. Abra o link no mesmo computador, oculte o painel, baixe o arquivo e compare o conteúdo com o original. O teste ainda usa os trackers públicos.
+| Pasta | O que contém |
+| --- | --- |
+| [`core`](core) | Links, protocolo e assinaturas. É código puro, usado pelo app e pelo receptor. |
+| [`app`](app) | O app de Windows: painel, bandeja, envio P2P e provedores de nuvem. |
+| [`receiver`](receiver) | A página que recebe os arquivos, compilada para WebAssembly. O navegador só expõe WebRTC e armazenamento a JavaScript, então [`host.js`](receiver/web/host.js) faz essa ponte. |
+| [`tools`](tools) | Preparação e compilação. |
+
+O app usa [libdatachannel](https://github.com/paullouisageneau/libdatachannel) para o WebRTC. As licenças das bibliotecas vão junto com o app, em `licenses`.
+
+### Testar os dois lados no mesmo computador
+
+```powershell
+python -m http.server 5174 --directory build\receiver
+```
+
+Compartilhe um arquivo e, no link copiado, troque `https://fdrop.kore.rest/receiver` por `http://localhost:5174/`, mantendo o `#magnet=…`. O teste ainda usa os rastreadores públicos.
 
 <details>
 <summary><strong>Publicar o receptor no Cloudflare Pages</strong></summary>
 
-O projeto Pages `fastdrop` usa o repositório GitHub, com publicação manual. O comando de build é `npm run build:receiver`, a saída é `build/receiver/` e a versão do Node é `24`. Não publique `dist/`, a pasta `build/` inteira ou credenciais do desktop.
+O receptor agora é compilado no Windows, então publique a pasta pronta no projeto `fastdrop`:
 
-Para usar outro domínio, associe-o primeiro em **Custom domains** no Pages e confira o CNAME para o endereço `pages.dev` do projeto. Altere a origem dos links em [`src/lib/share.ts`](src/lib/share.ts) e recompile o desktop. A rota `/receiver` usa o fallback de SPA do Pages e deve abrir diretamente por HTTPS.
+```powershell
+npx wrangler pages deploy build\receiver --project-name fastdrop
+```
 
-Se trocar os trackers, atualize também as políticas de segurança do [desktop](index.html) e do [receptor](receiver/public/_headers). Verifique uma transferência real após a publicação.
+O comando de build antigo do projeto (`npm run build:receiver`) não existe mais. Desative a publicação automática para que um push não tente usá-lo.
+
+Para usar outro domínio, associe-o em **Custom domains**, altere `RECEIVER_URL` em [`core/share.blood`](core/share.blood) e compile o app de novo. Se trocar os rastreadores, atualize também a política de segurança em [`receiver/web/_headers`](receiver/web/_headers).
 
 </details>
 
 ---
 
-[FastDrop](https://github.com/korefs/fastdrop) · Licença MIT
+[Repositório](https://github.com/korefs/fastdrop) · Licença MIT

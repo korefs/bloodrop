@@ -1,0 +1,52 @@
+namespace bloodrop.core
+
+fn example(in_path: bool) -> Bucket {
+    Bucket {
+        endpoint: "https://s3.amazonaws.com", zone: "us-east-1", name: "examplebucket", access_key: "AKIAIOSFODNN7EXAMPLE"
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", in_path
+    }
+}
+
+const STAMP: str = "20130524T000000Z"
+
+// Both signatures come from the examples in Amazon's documentation.
+test "S3 signatures match the documented examples" {
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let get = sign(example(false), "GET", "test.txt", STAMP, empty, [("range", "bytes=0-9")])?
+    assert get.url == "https://examplebucket.s3.amazonaws.com/test.txt"
+    assert get.headers[get.headers.len() - 1].ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    let body = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    let put = sign(example(false), "PUT", "test$$file.text", STAMP, body, [("x-amz-storage-class", "REDUCED_REDUNDANCY"), ("date", "Fri, 24 May 2013 00:00:00 GMT")])?
+    assert put.url.ends_with("/test%24file.text")
+    assert put.headers[put.headers.len() - 1].ends_with("Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+}
+
+test "a bucket in the path keeps the path and port of the endpoint" {
+    let b = example(true)
+    b.endpoint = "https://abc.supabase.co/storage/v1/s3"
+    assert sign(b, "PUT", "foto de férias.png", STAMP, UNSIGNED, [])?.url == "https://abc.supabase.co/storage/v1/s3/examplebucket/foto%20de%20f%C3%A9rias.png"
+    assert sign(b, "HEAD", "", STAMP, UNSIGNED, [])?.url == "https://abc.supabase.co/storage/v1/s3/examplebucket"
+    b.endpoint = "http://127.0.0.1:9000/"
+    assert sign(b, "HEAD", "", STAMP, UNSIGNED, [])?.url == "http://127.0.0.1:9000/examplebucket"
+}
+
+test "a file name cannot break out of the upload form" {
+    let (head, tail) = form_edges("b", "a\"\r\nX: 1.txt")
+    assert head.contains("filename=\"a%22%0D%0AX: 1.txt\"")
+    assert tail == "\r\n--b--\r\n"
+}
+
+test "the sign-in accepts only the answer to its own question" {
+    assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let url = sign_in_url("https://a.test/auth", "id", "http://127.0.0.1:5/", "s1", "v")
+    assert url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5%2F") && url.contains("code_challenge_method=S256")
+    assert read_sign_in("GET /?state=s1&code=4%2Fab HTTP/1.1\r\nHost: x\r\n\r\n", "s1") == .Code { code: "4/ab" }
+    assert read_sign_in("GET /?state=s1&error=access_denied HTTP/1.1\r\n\r\n", "s1") == .Denied
+    assert read_sign_in("GET /?state=other&code=4 HTTP/1.1\r\n\r\n", "s1") == .Unrelated
+    assert read_sign_in("GET /favicon.ico HTTP/1.1\r\n\r\n", "s1") == .Unrelated
+}
+
+test "versions compare by number" {
+    assert is_newer("v2.10.0", "2.9.3")
+    assert !is_newer("v1.5.2", "2.0.0") && !is_newer("v2.0.0", "2.0.0") && !is_newer("nada", "2.0.0")
+}

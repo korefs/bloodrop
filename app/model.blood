@@ -1,0 +1,435 @@
+/// Everything the panel knows and decides. It touches nothing outside: what must happen goes to
+/// `effects`, which the main loop carries out.
+namespace bloodrop.app
+
+@derive(Eq, Copy)
+enum Phase { Idle, Preparing, Active, Stopped, Success, Failed }
+
+struct Item {
+    id: u64
+    path: str
+    name: str
+    phase: Phase = .Idle
+    url: str = ""
+    provider: Option<Provider> = .None
+    error: str = ""
+    /// The P2P share in progress, or 0. Each start gets a new number, so late news is ignored.
+    run: u64 = 0
+    /// The upload in progress, or 0, and where it goes.
+    upload: u64 = 0
+    target: Option<Provider> = .None
+    percent: u64 = 0
+    peers: u64 = 0
+    sent: u64 = 0
+    speed: u64 = 0
+    since_ms: u64 = 0
+}
+
+@derive(Eq, Copy)
+enum Page { Files, Settings, Edit { provider: Provider } }
+
+@derive(Eq, Copy)
+enum Dialog { Nothing, Upload { id: u64 }, Remove { id: u64 }, Quit }
+
+@derive(Eq)
+enum Effect {
+    Prepare { run: u64, path: str }
+    StopShare { run: u64 }
+    Upload { run: u64, path: str, provider: Provider }
+    Copy { text: str }
+    Notify { text: str }
+    Save
+    PickFiles
+    Hide
+    Show
+    Connect { credentials: GoogleCredentials }
+    Test { settings: S3 }
+    AutoStart { on: bool }
+    CheckUpdate
+    OpenReleases
+    Quit
+}
+
+enum Msg {
+    Tick
+    Hide
+    Back
+    PickFiles
+    OpenSettings
+    Share { id: u64 }
+    Stop { id: u64 }
+    Copy { id: u64 }
+    AskUpload { id: u64 }
+    AskRemove { id: u64 }
+    AskQuit
+    /// Windows is ending the session.
+    QuitNow
+    Confirm
+    Dismiss
+    CloseNotice
+    ToggleMenu
+    PickProvider { at: u64 }
+    ToggleHelp
+    Edit { provider: Provider }
+    Field { at: u64, change: ui.FieldChange }
+    FlipPathStyle
+    FlipAutoCopy
+    FlipAutoStart
+    TestS3
+    SaveS3
+    ConnectDrive
+    DisconnectDrive
+    CheckUpdate
+    OpenReleases
+}
+
+const NO_PEERS_MS: u64 = 30000
+const COPIED_MS: u64 = 2000
+
+/// The fields of the form for an S3 service; the first one depends on the provider.
+const S3_LABELS: [str; 6] = ["Endpoint HTTPS", "Região", "Bucket", "Chave de acesso", "Chave secreta", "URL pública base (opcional)"]
+const GOOGLE_LABELS: [str; 2] = ["Client ID", "Client secret"]
+
+struct Model {
+    config: Config = Config {}
+    items: Vec<Item> = []
+    page: Page = .Files
+    dialog: Dialog = .Nothing
+    /// The provider chosen in the upload dialog.
+    picked: Option<Provider> = .None
+    menu_open: bool = false
+    help_open: bool = false
+    notice: str = ""
+    copied: str = ""
+    copied_until: u64 = 0
+    feedback: str = ""
+    /// A test or a sign-in is running, so its form must not change.
+    waiting: bool = false
+    auto_start: bool = false
+    update: str = ""
+    update_ready: bool = false
+    fields: Vec<ui.TextField> = []
+    path_style: bool = true
+    /// Google credentials given by the environment, if any.
+    preset: GoogleCredentials = GoogleCredentials {}
+    last_id: u64 = 0
+    /// Grows with each change of page, so a page never opens at an old scroll position.
+    visit: u64 = 0
+    now: u64 = 0
+    effects: Vec<Effect> = []
+}
+
+fn open_model(move loaded: Loaded, preset: GoogleCredentials, auto_start: bool) -> Model {
+    let m = Model { config: loaded.config, notice: loaded.notice, preset: preset.clone(), auto_start }
+    for s in m.config.upload_history.clone() {
+        if m.items.any({ i => i.path == s.path }) { continue }
+        m.last_id += 1
+        let phase: Phase = if s.state == "success" { .Success } else if s.state == "idle" { .Idle } else { .Stopped }
+        m.items.push(Item { id: m.last_id, path: s.path.clone(), name: s.name.clone(), phase, url: s.url.clone() ?? "", provider: provider_of(s.provider) })
+    }
+    m
+}
+
+/// The configuration to save now, with the list as it would come back after a restart.
+fn Model.to_save(m: Model) -> Config {
+    let c = m.config.clone()
+    c.upload_history = m.items.map({ i =>
+        let state = match i.phase { .Success => "success", .Idle => "idle", _ => "stopped" }
+        let provider: Option<str> = if i.provider is .Some(p) { .Some(p.key()) } else { .None }
+        restore(Saved { path: i.path.clone(), name: i.name.clone(), state, url: .Some(i.url.clone()), provider })
+    })
+    c
+}
+
+fn Model.act(mut m: Model, move e: Effect) { m.effects.push(move e) }
+fn Model.fresh(mut m: Model) -> u64 { m.last_id += 1; m.last_id }
+fn Model.find(m: Model, id: u64) -> Option<u64> { m.items.find_index({ i => i.id == id }) }
+fn Model.sharing(m: Model) -> u64 { m.items.count({ i => i.run != 0 }) }
+fn Model.busy(m: Model) -> bool { m.items.any({ i => i.run != 0 || i.upload != 0 }) }
+
+/// Puts files at the top of the list. One that is already there only moves.
+fn Model.add(mut m: Model, paths: [str]) {
+    let changed = false
+    for path in paths {
+        if path == "" { continue }
+        let item = Item { id: 0, path: path.clone(), name: base_name(path) }
+        if m.items.find_index({ i => i.path == path }) is .Some(at) {
+            item = m.items[at].clone()
+            m.items.retain({ i => i.path != path })
+        }
+        if item.id == 0 { item.id = m.fresh() }
+        let _ = try m.items.insert(0, move item)
+        changed = true
+    }
+    if changed { m.page = .Files; m.act(.Save) }
+}
+
+fn Model.on(mut m: Model, move msg: Msg) {
+    match move msg {
+        .Tick => {}
+        .Hide => m.act(.Hide)
+        .Back => m.back()
+        .PickFiles => m.act(.PickFiles)
+        .OpenSettings => { m.page = .Settings; m.visit += 1; m.clear() }
+        .Share { id } => m.share(id)
+        .Stop { id } => m.stop(id)
+        .Copy { id } => { if m.find(id) is .Some(i) { m.copy_link(m.items[i].url.clone()) } }
+        .AskUpload { id } => { m.clear(); m.picked = m.config.fallback_provider(); m.dialog = .Upload { id } }
+        .AskRemove { id } => m.dialog = .Remove { id }
+        .AskQuit => { if m.busy() { m.dialog = .Quit } else { m.act(.Quit) } }
+        .QuitNow => m.act(.Quit)
+        .Confirm => m.confirm()
+        .Dismiss => { m.dialog = .Nothing; m.clear() }
+        .CloseNotice => m.notice = ""
+        .ToggleMenu => m.menu_open = !m.menu_open
+        .PickProvider { at } => m.pick(at)
+        .ToggleHelp => m.help_open = !m.help_open
+        .Edit { provider } => m.edit(provider)
+        .Field { at, change } => { if at < m.fields.len() && !m.waiting { let _ = m.fields[at].apply_change(change) } }
+        .FlipPathStyle => m.path_style = !m.path_style
+        .FlipAutoCopy => { m.config.auto_copy = !m.config.auto_copy; m.act(.Save) }
+        .FlipAutoStart => m.act(.AutoStart { on: !m.auto_start })
+        .TestS3 => { m.waiting = true; m.feedback = "Testando…"; m.act(.Test { settings: m.form_s3() }) }
+        .SaveS3 => m.save_s3()
+        .ConnectDrive => m.connect()
+        .DisconnectDrive => {
+            m.config.drive_account = .None
+            m.fields = blank_fields(GOOGLE_LABELS.len())
+            m.act(.Save)
+        }
+        .CheckUpdate => { m.update = "Verificando…"; m.act(.CheckUpdate) }
+        .OpenReleases => m.act(.OpenReleases)
+    }
+}
+
+/// Forgets what only made sense on the previous screen.
+fn Model.clear(mut m: Model) {
+    m.menu_open = false
+    m.help_open = false
+    m.feedback = ""
+}
+
+fn Model.back(mut m: Model) {
+    if m.waiting { return }
+    let to: Page = if m.page is .Edit { .. } { .Settings } else { .Files }
+    if m.dialog != .Nothing { m.dialog = .Nothing } else if m.page == .Files { m.act(.Hide) } else { m.page = to; m.visit += 1 }
+    m.clear()
+}
+
+fn Model.share(mut m: Model, id: u64) {
+    let .Some(i) = m.find(id) else { return }
+    if m.items[i].run != 0 || m.items[i].upload != 0 { return }
+    let run = m.fresh()
+    let path = m.items[i].path.clone()
+    m.items[i] = Item { id, path: path.clone(), name: m.items[i].name.clone(), phase: .Preparing, run }
+    m.act(.Prepare { run, path })
+}
+
+fn Model.stop(mut m: Model, id: u64) {
+    let .Some(i) = m.find(id) else { return }
+    m.end_share(i)
+    m.items[i].phase = .Stopped
+    m.items[i].url = ""
+}
+
+fn Model.end_share(mut m: Model, i: u64) {
+    let run = m.items[i].run
+    if run == 0 { return }
+    m.items[i].run = 0
+    m.act(.StopShare { run })
+}
+
+fn Model.copy_link(mut m: Model, url: str) {
+    if url == "" { return }
+    m.copied = url.clone()
+    m.copied_until = m.now + COPIED_MS
+    m.act(.Copy { text: url.clone() })
+}
+
+fn Model.link_ready(mut m: Model, i: u64) {
+    if m.config.auto_copy { m.copy_link(m.items[i].url.clone()) }
+    m.act(.Notify { text: "Link pronto: ${m.items[i].name}" })
+}
+
+fn Model.confirm(mut m: Model) {
+    let dialog = m.dialog
+    match dialog {
+        .Nothing => return
+        .Quit => m.act(.Quit)
+        .Remove { id } => {
+            if m.find(id) is .Some(i) {
+                m.end_share(i)
+                m.items.retain({ item => item.id != id })
+                m.act(.Save)
+            }
+        }
+        .Upload { id } => {
+            let .Some(provider) = m.picked else { return }
+            if m.find(id) is .Some(i) && m.items[i].upload == 0 {
+                let run = m.fresh()
+                let path = m.items[i].path.clone()
+                m.items[i].upload = run
+                m.items[i].target = .Some(provider)
+                m.items[i].percent = 0
+                m.items[i].error = ""
+                m.act(.Upload { run, path, provider })
+            }
+        }
+    }
+    m.dialog = .Nothing
+    m.clear()
+}
+
+/// The same menu chooses the alternative in the settings and the provider of one upload.
+fn Model.pick(mut m: Model, at: u64) {
+    m.menu_open = false
+    m.help_open = false
+    let choice: Option<Provider> = if at == 0 || at > PROVIDERS.len() { .None } else { .Some(PROVIDERS[at - 1]) }
+    if choice is .Some(p) && !m.config.has(p) { return }
+    if m.dialog != .Nothing { m.picked = choice; return }
+    m.config.fallback = if choice is .Some(p) { .Some(p.key()) } else { .None }
+    m.act(.Save)
+}
+
+fn blank_fields(count: u64) -> Vec<ui.TextField> {
+    let out: Vec<ui.TextField> = []
+    for _ in 0..count { out.push(ui.TextField {}) }
+    out
+}
+
+fn Model.edit(mut m: Model, provider: Provider) {
+    m.clear()
+    m.page = .Edit { provider }
+    m.visit += 1
+    if provider == .Drive { m.fields = blank_fields(GOOGLE_LABELS.len()); return }
+    let s = (if provider == .Supabase { m.config.supabase.clone() } else { m.config.generic.clone() }) ?? S3 {}
+    m.path_style = s.force_path_style
+    m.fields = blank_fields(S3_LABELS.len())
+    let first = if provider == .Supabase { s.project_id.clone() } else { s.endpoint.clone() }
+    let values = [first, s.zone, s.bucket, s.access_key_id, s.secret_access_key, s.public_url_base]
+    for i in 0..values.len() { m.fields[i].set(values[i]) }
+}
+
+fn Model.value(m: Model, at: u64) -> str { m.fields[at].value.trim().clone() }
+
+fn Model.form_s3(m: Model) -> S3 {
+    let supabase = m.page == (.Edit { provider: .Supabase })
+    S3 {
+        endpoint: if supabase { "" } else { m.value(0) }, project_id: if supabase { m.value(0) } else { "" }
+        zone: m.value(1), bucket: m.value(2), access_key_id: m.value(3), secret_access_key: m.value(4)
+        public_url_base: m.value(5), force_path_style: supabase || m.path_style
+    }
+}
+
+fn Model.save_s3(mut m: Model) {
+    let s = m.form_s3()
+    let checked = try s3_bucket(s)
+    if m.value(0) == "" { m.feedback = "Preencha todos os campos obrigatórios."; return }
+    if checked is .Err(e) { m.feedback = e.message.clone(); return }
+    if s.project_id != "" { m.config.supabase = .Some(s) } else { m.config.generic = .Some(s) }
+    m.feedback = "Conexão salva."
+    m.act(.Save)
+}
+
+/// Credentials saved by FastDrop, or else those of the environment.
+fn Model.known_credentials(m: Model) -> Option<GoogleCredentials> {
+    let g = m.config.google_credentials.clone() ?? m.preset.clone()
+    if g.client_id != "" && g.client_secret != "" { .Some(g) } else { .None }
+}
+
+fn Model.connect(mut m: Model) {
+    let typed = GoogleCredentials { client_id: m.value(0), client_secret: m.value(1) }
+    let credentials = if typed.client_id == "" && typed.client_secret == "" { m.known_credentials() ?? typed } else { typed }
+    if credentials.client_id == "" || credentials.client_secret == "" { m.feedback = "Preencha os dois campos."; return }
+    m.waiting = true
+    m.feedback = "Aguardando autorização no navegador…"
+    m.act(.Connect { credentials })
+}
+
+/// News from the threads behind the panel.
+fn Model.hear(mut m: Model, move r: Report) {
+    match move r {
+        .Hashing { id, percent } => { if m.by_run(id) is .Some(i) { m.items[i].percent = percent } }
+        .Sharing { id, link } => {
+            if m.by_run(id) is .Some(i) {
+                m.items[i].phase = .Active
+                m.items[i].url = link
+                m.items[i].since_ms = m.now
+                m.link_ready(i)
+            }
+        }
+        .Traffic { id, peers, sent, speed } => {
+            if m.by_run(id) is .Some(i) {
+                m.items[i].peers = peers
+                m.items[i].sent = sent
+                m.items[i].speed = speed
+            }
+        }
+        .Failed { id, message } => {
+            if m.by_run(id) is .Some(i) {
+                m.end_share(i)
+                m.items[i].phase = .Failed
+                m.items[i].url = ""
+                m.items[i].error = message
+            }
+        }
+        .Uploading { id, percent } => { if m.by_upload(id) is .Some(i) { m.items[i].percent = percent } }
+        .Uploaded { id, url } => {
+            // Only now that the copy has a link does the direct one stop.
+            if m.by_upload(id) is .Some(i) {
+                m.end_share(i)
+                m.items[i].upload = 0
+                m.items[i].phase = .Success
+                m.items[i].provider = m.items[i].target
+                m.items[i].url = url
+                m.act(.Save)
+                m.link_ready(i)
+            }
+        }
+        .UploadFailed { id, message } => {
+            if m.by_upload(id) is .Some(i) {
+                m.items[i].upload = 0
+                m.items[i].error = message
+            }
+        }
+        .Connected { sealed } => {
+            m.waiting = false
+            m.feedback = ""
+            m.config.drive_account = .Some(sealed)
+            m.config.google_credentials = .None
+            m.act(.Save)
+            m.act(.Show)
+        }
+        .Checked { error } => {
+            m.waiting = false
+            m.feedback = error ?? "Conexão verificada."
+            if m.page == (.Edit { provider: .Drive }) { m.act(.Show) }
+        }
+        .Update { tag } => {
+            m.update_ready = tag is .Some(_)
+            m.update = if tag is .Some(t) { "Nova versão: $t" } else { "Você está na versão mais recente." }
+        }
+        .UpdateFailed => m.update = "Não foi possível verificar atualizações."
+        .Stopped => {}
+    }
+}
+
+fn Model.by_run(m: Model, run: u64) -> Option<u64> { m.items.find_index({ i => i.run == run }) }
+fn Model.by_upload(m: Model, run: u64) -> Option<u64> { m.items.find_index({ i => i.upload == run }) }
+
+/// The line under the name of a file.
+fn Item.status(i: Item, now: u64) -> str {
+    if i.upload != 0 { return if i.percent == 0 { "Enviando para a nuvem…" } else { "Enviando para a nuvem · ${i.percent}%" } }
+    match i.phase {
+        .Idle => "Pronto para compartilhar"
+        .Preparing => "Preparando · ${i.percent}%"
+        .Active => {
+            if i.peers > 0 || i.sent > 0 {
+                "${i.peers} ${if i.peers == 1 { "par" } else { "pares" }} · ${bloodrop.core.size_text(i.sent)} enviados · ${bloodrop.core.size_text(i.speed)}/s"
+            } else if now > i.since_ms + NO_PEERS_MS { "Sem pares. Aguarde ou use a nuvem." } else { "Aguardando destinatário" }
+        }
+        .Stopped => "Compartilhamento encerrado"
+        .Failed => "Falha na conexão"
+        .Success => if i.provider is .Some(p) { p.label() } else { "Link salvo" }
+    }
+}

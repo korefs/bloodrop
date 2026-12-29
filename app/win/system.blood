@@ -1,0 +1,389 @@
+/// Windows itself: tray icon, dropped files, clipboard, start with the session and protected
+/// secrets.
+namespace bloodrop.app
+
+shareable extern service Native {
+    fn find_window(parent: u64, after: u64, @ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowExW"
+    fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn this_process() -> u32 = "GetCurrentProcessId"
+    fn window_rect(hwnd: u64, mut r: Rect) -> i32 = "GetWindowRect"
+    fn move_window(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn to_front(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn let_front(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn work_area(action: u32, zero: u32, mut r: Rect, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn monitor_of(r: Rect, flags: u32) -> u64 = "MonitorFromRect"
+    fn monitor_info(monitor: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn cursor(mut p: Point) -> i32 = "GetCursorPos"
+    fn send(hwnd: u64, message: u32, wp: u64, data: CopyData) -> i64 = "SendMessageW"
+    fn message_name(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn message_box(hwnd: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn new_menu() -> u64 = "CreatePopupMenu"
+    fn add_item(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn show_menu(menu: u64, flags: u32, x: i32, y: i32, zero: i32, hwnd: u64, rect: u64) -> i32 = "TrackPopupMenu"
+    fn drop_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn module_path(module: u64, @ptr mut out: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn load_icon(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn metric(which: i32) -> i32 = "GetSystemMetrics"
+    fn tray(action: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"
+    fn tray_rect(id: TrayId, mut r: Rect) -> i32 = "Shell_NotifyIconGetRect"
+    fn accept_files(hwnd: u64, on: i32) = "DragAcceptFiles"
+    fn dropped(drop: u64, index: u32, @ptr mut out: [u16], size: u32) -> u32 = "DragQueryFileW"
+    fn end_drop(drop: u64) = "DragFinish"
+    fn open(hwnd: u64, @ptr verb: [u16], @ptr target: [u16], arguments: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn hook(hwnd: u64, cb: std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>, id: u64, data: u64) -> i32 = "SetWindowSubclass"
+    fn next_hook(hwnd: u64, message: u32, wp: u64, lp: u64) -> u64 = "DefSubclassProc"
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard(format: u32, memory: u64) -> u64 = "SetClipboardData"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn global_alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(memory: u64) -> u64 = "GlobalLock"
+    fn global_unlock(memory: u64) -> i32 = "GlobalUnlock"
+    fn global_free(memory: u64) -> u64 = "GlobalFree"
+    fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn set_value(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn delete_value(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn get_value(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, data: u64, size: u64) -> i32 = "RegGetValueW"
+    fn sleep(ms: u32) = "Sleep"
+    fn choose_files(@ptr mut spec: [u8]) -> i32 = "GetOpenFileNameW"
+    fn protect(input: Blob, about: u64, salt: u64, zero: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptProtectData"
+    fn unprotect(input: Blob, about: u64, salt: u64, zero: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptUnprotectData"
+}
+
+@derive(Copy, Eq) @repr(C)
+struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+@derive(Copy) @repr(C)
+struct Point { x: i32 = 0, y: i32 = 0 }
+@derive(Copy) @repr(C)
+struct MonitorInfo { size: u32 = 40, whole: Rect = Rect {}, work: Rect = Rect {}, flags: u32 = 0 }
+@derive(Copy) @repr(C)
+struct TrayId { size: u32 = 40, hwnd: u64, id: u32 = 1, a: u64 = 0, b: u64 = 0 }
+@derive(Copy) @repr(C)
+struct CopyData { tag: u64, size: u32, address: u64 }
+@derive(Copy) @repr(C)
+struct Blob { size: u32 = 0, address: u64 = 0 }
+
+/// What reaches the panel from outside its own window.
+@derive(Eq)
+enum Outside {
+    TrayClick
+    TrayMenu
+    TrayGone
+    Files { paths: Vec<str> }
+    /// Another copy of the app was started; it hands over its files and leaves.
+    Summoned
+}
+
+const WINDOW_CLASS: str = "BloodUiWindowClass"
+const WM_DROPFILES: u32 = 0x0233
+const WM_COPYDATA: u32 = 0x004a
+const WM_TRAY: u32 = 0x8400
+const LEFT_UP: u64 = 0x0202
+const RIGHT_UP: u64 = 0x0205
+const SUMMON: u64 = 0xb100d
+const CURRENT_USER: u64 = 0xffff_ffff_8000_0001
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const MAX_DROP: u64 = 1048576
+
+shareable extern service HookSymbol {
+    @c_symbol("bloodrop_window_hook")
+    fn address() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
+}
+
+/// What the window hook shares with the panel. `reborn` is the message that a restarted taskbar
+/// sends so that programs add their icons again.
+struct Hooked { events: Vec<Outside> = [], reborn: u32 }
+
+/// Sees every message of the panel first. `data` is the box with a [[Hooked]].
+@c_fn("bloodrop_window_hook")
+fn window_hook(hwnd: u64, message: u32, wp: u64, lp: u64, _id: u64, data: u64) -> u64 needs { Native, Memory } {
+    if message == WM_TRAY {
+        if (lp & 0xffff) == LEFT_UP { queue(data, .TrayClick) }
+        if (lp & 0xffff) == RIGHT_UP { queue(data, .TrayMenu) }
+        return 0
+    }
+    if message == WM_DROPFILES {
+        queue(data, .Files { paths: dropped_paths(wp) })
+        return 0
+    }
+    // Messages with a registered name start here.
+    if message >= 0xc000 {
+        let reborn = std.hot.try_with_box_mut<Hooked, u32>(data) { mut h => h.reborn } ?? 0
+        if message == reborn { queue(data, .TrayGone) }
+    }
+    if message == WM_COPYDATA && lp != 0 {
+        let raw: Vec<u8> = Vec.filled(24, 0)
+        Memory.copy_in(mut raw, lp, 24)
+        if le(raw, 0, 8) == SUMMON {
+            let size = std.num.min(le(raw, 8, 4), MAX_DROP)
+            let text: Vec<u8> = Vec.filled(size, 0)
+            if size > 0 { Memory.copy_in(mut text, le(raw, 16, 8), size) }
+            queue(data, .Summoned)
+            let paths = std.text.split(std.text.from_utf8_lossy(text), "\n").filter({ p => !p.is_empty() })
+            if paths.len() > 0 { queue(data, .Files { paths }) }
+            return 1
+        }
+    }
+    Native.next_hook(hwnd, message, wp, lp)
+}
+
+fn queue(data: u64, move event: Outside) {
+    let _ = std.hot.try_with_box_mut<Hooked, ()>(data) { mut h => h.events.push(event.clone()) }
+}
+
+fn le(raw: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n = n | (raw[at + i].to_u64() << (i * 8)) }
+    n
+}
+
+fn dropped_paths(drop: u64) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let buf: Vec<u16> = Vec.filled(32768, 0)
+    let count = Native.dropped(drop, 0xffff_ffff, mut buf, 0)
+    for i in 0..count { if Native.dropped(drop, i, mut buf, 32768) > 0 { out.push(from_wide(buf)) } }
+    Native.end_drop(drop)
+    out
+}
+
+/// The panel as Windows sees it, with its tray icon.
+@derive(Copy)
+struct Desk { hwnd: u64, events: u64, icon: u64 }
+
+fn Desk.attach(title: str) -> Option<Desk> needs { Native, HookSymbol } {
+    let hwnd = own_window(title)
+    if hwnd == 0 { return .None }
+    let events = std.hot.box_new<Hooked>(Hooked { reborn: Native.message_name(wide("TaskbarCreated")) })
+    if Native.hook(hwnd, HookSymbol.address(), 1, events) == 0 { return .None }
+    Native.accept_files(hwnd, 1)
+    let side = std.num.max(Native.metric(49), 16)
+    let icon = Native.load_icon(Native.module(0), 1, 1, side, side, 0)
+    let desk = Desk { hwnd, events, icon }
+    desk.show_tray()
+    .Some(desk)
+}
+
+fn own_window(title: str) -> u64 needs { Native } {
+    let at: u64 = 0
+    loop {
+        at = Native.find_window(0, at, wide(WINDOW_CLASS), wide(title))
+        if at == 0 { return 0 }
+        let pid: u32 = 0
+        let _ = Native.window_process(at, mut pid)
+        if pid == Native.this_process() { return at }
+    }
+}
+
+/// `NOTIFYICONDATAW`, whose layout Windows fixes: 976 bytes on 64-bit systems.
+fn Desk.tray_data(d: Desk, flags: u32, tip: str, title: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(976)
+    b.put_u32_le(0, 976)
+    b.put_u64_le(8, d.hwnd)
+    b.put_u32_le(16, 1)
+    b.put_u32_le(20, flags)
+    b.put_u32_le(24, WM_TRAY)
+    b.put_u64_le(32, d.icon)
+    put_wide(mut b, 40, tip, 128)
+    put_wide(mut b, 304, text, 256)
+    put_wide(mut b, 820, title, 64)
+    b.put_u32_le(948, 1)
+    b
+}
+
+/// Writes text cut to `room` units, always leaving the final NUL.
+fn put_wide(mut b: std.bytes.Bytes, at: u64, text: str, room: u64) {
+    let units = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(units.len(), room - 1) { b.put_u16_le(at + i * 2, units[i]) }
+}
+
+fn Desk.show_tray(d: Desk) needs { Native } {
+    let _ = Native.tray(0, d.tray_data(7, "Bloodrop · Arraste arquivos para compartilhar", "", "").view_of())
+}
+
+fn Desk.hide_tray(d: Desk) needs { Native } { let _ = Native.tray(2, d.tray_data(0, "", "", "").view_of()) }
+
+/// A Windows notification from the tray icon.
+fn Desk.notify(d: Desk, text: str) needs { Native } { let _ = Native.tray(1, d.tray_data(16, "", "Bloodrop", text).view_of()) }
+
+fn Desk.take_events(d: Desk) -> Vec<Outside> {
+    std.hot.try_with_box_mut<Hooked, Vec<Outside>>(d.events) { mut h => std.mem.take(mut h.events) } ?? []
+}
+
+fn Desk.is_visible(d: Desk) -> bool needs { Native } { Native.is_visible(d.hwnd) != 0 }
+
+/// Puts the panel next to the tray icon, inside the screen that holds it.
+fn Desk.place(d: Desk) needs { Native } {
+    let own = Rect {}
+    let icon = Rect {}
+    if Native.window_rect(d.hwnd, mut own) == 0 { return }
+    let info = MonitorInfo {}
+    let has_icon = Native.tray_rect(TrayId { hwnd: d.hwnd }, mut icon) == 0
+    if has_icon { let _ = Native.monitor_info(Native.monitor_of(icon, 2), mut info) }
+    if info.work.right == info.work.left { let _ = Native.work_area(0x30, 0, mut info.work, 0) }
+    let (x, y) = panel_place(icon, info.work, own.right - own.left, own.bottom - own.top, has_icon)
+    let _ = Native.move_window(d.hwnd, 0, x, y, 0, 0, 0x15)
+}
+
+fn clamp(v: i32, low: i32, high: i32) -> i32 { std.num.max(low, std.num.min(v, high)) }
+
+fn panel_place(icon: Rect, area: Rect, w: i32, h: i32, has_icon: bool) -> (i32, i32) {
+    let gap: i32 = 8
+    if !has_icon { return (area.right - w - gap, area.bottom - h - gap) }
+    let x = icon.left + (icon.right - icon.left - w) / 2
+    let below = icon.top < area.top + (area.bottom - area.top) / 2
+    let y = if below { icon.bottom + gap } else { icon.top - h - gap }
+    (clamp(x, area.left + gap, area.right - w - gap), clamp(y, area.top + gap, area.bottom - h - gap))
+}
+
+/// The right-click menu. Returns 1 to open the panel, 2 to quit and 0 for neither.
+fn Desk.menu(d: Desk) -> i32 needs { Native } {
+    let menu = Native.new_menu()
+    if menu == 0 { return 0 }
+    let _ = Native.add_item(menu, 0, 1, wide("Abrir o Bloodrop"))
+    let _ = Native.add_item(menu, 0, 2, wide("Sair"))
+    let p = Point {}
+    let _ = Native.cursor(mut p)
+    // Without focus the menu would stay open after a click elsewhere.
+    let _ = Native.to_front(d.hwnd)
+    let picked = Native.show_menu(menu, 0x0182, p.x, p.y, 0, d.hwnd, 0)
+    let _ = Native.drop_menu(menu)
+    picked
+}
+
+fn Desk.put_text(d: Desk, text: str) -> bool needs { Native, Memory } {
+    let bytes = std.bytes.Bytes.new()
+    for u in wide(text) { bytes.push_u16_le(u) }
+    let memory = Native.global_alloc(2, bytes.len())
+    if memory == 0 { return false }
+    let at = Native.global_lock(memory)
+    if at != 0 {
+        Memory.copy_out(at, bytes.view_of(), bytes.len())
+        let _ = Native.global_unlock(memory)
+        // Another program may hold the clipboard for a moment.
+        for _ in 0u64..10 {
+            if Native.open_clipboard(d.hwnd) != 0 {
+                let _ = Native.empty_clipboard()
+                let owned = Native.set_clipboard(13, memory) != 0
+                let _ = Native.close_clipboard()
+                if owned { return true }
+                break
+            }
+            Native.sleep(10)
+        }
+    }
+    let _ = Native.global_free(memory)
+    false
+}
+
+/// The Windows file picker, on top of the panel. Empty when the user cancels.
+fn Desk.pick_files(d: Desk) -> Vec<str> needs { Native, Memory } {
+    let room: u64 = 65536
+    let names = Memory.alloc(0x40, room * 2)
+    if names == 0 { return [] }
+    defer { let _ = Memory.free(names) }
+    // `OPENFILENAMEW`: 152 bytes on 64-bit systems.
+    let spec = std.bytes.Bytes.zeroed(152)
+    spec.put_u32_le(0, 152)
+    spec.put_u64_le(8, d.hwnd)
+    spec.put_u64_le(48, names)
+    spec.put_u32_le(56, room.to_u32())
+    // Explorer look, several files, only existing ones, and keep the current folder.
+    spec.put_u32_le(96, 0x0008_1a0c)
+    let raw = spec.view_of().to_vec()
+    if Native.choose_files(mut raw) == 0 { return [] }
+    let bytes: Vec<u8> = Vec.filled(room * 2, 0)
+    Memory.copy_in(mut bytes, names, room * 2)
+    let units: Vec<u16> = Vec.filled(room, 0)
+    for i in 0..room { units[i] = le(bytes, i * 2, 2).to_u16() }
+    picked_paths(units)
+}
+
+/// One file comes as its path. Several come as their folder and then each name, all ended by NUL.
+fn picked_paths(units: [u16]) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    while from < units.len() && units[from] != 0 {
+        let part = from_wide(units[from..])
+        from += std.utf16.utf8_to_utf16(part).len() + 1
+        parts.push(part)
+    }
+    if parts.len() < 2 { return parts }
+    let folder = if parts[0].ends_with("\\") { parts[0].clone() } else { "${parts[0]}\\" }
+    let out: Vec<str> = []
+    for i in 1..parts.len() { out.push("$folder${parts[i]}") }
+    out
+}
+
+fn open_in_browser(url: str) -> bool needs { Native } { Native.open(0, wide("open"), wide(url), 0, 0, 1) > 32 }
+
+fn show_error(text: str) needs { Native } { let _ = Native.message_box(0, wide(text), wide("Bloodrop"), 0x10) }
+
+fn own_path() -> str needs { Native } {
+    let out: Vec<u16> = Vec.filled(32768, 0)
+    let _ = Native.module_path(0, mut out, 32768)
+    from_wide(out)
+}
+
+fn set_auto_start(on: bool) -> bool needs { Native } {
+    if on {
+        let command = wide("\"${own_path()}\" --hidden")
+        return Native.set_value(CURRENT_USER, wide(RUN_KEY), wide("Bloodrop"), 1, command, (command.len() * 2).to_u32()) == 0
+    }
+    // 2 means that the value was not there.
+    let code = Native.delete_value(CURRENT_USER, wide(RUN_KEY), wide("Bloodrop"))
+    code == 0 || code == 2
+}
+
+fn has_auto_start() -> bool needs { Native } { Native.get_value(CURRENT_USER, wide(RUN_KEY), wide("Bloodrop"), 2, 0, 0, 0) == 0 }
+
+/// Claims the only running copy. When another one has it, hands over `paths` and returns `false`.
+fn claim_instance(paths: [str]) -> bool needs { Native, Memory } {
+    let mutex = Native.create_mutex(0, 0, wide("Local\\Bloodrop"))
+    if mutex == 0 { return true }
+    let state = Native.wait(mutex, 0)
+    // 0x80 is a mutex whose last owner ended without releasing it.
+    if state == 0 || state == 0x80 { return true }
+    let hwnd = Native.find_window(0, 0, wide(WINDOW_CLASS), wide(PANEL_TITLE))
+    if hwnd == 0 { return false }
+    let pid: u32 = 0
+    let _ = Native.window_process(hwnd, mut pid)
+    let _ = Native.let_front(pid)
+    let text = std.bytes.Bytes.new()
+    for p in paths { text.push_str(p); text.push_byte('\n') }
+    let at = Memory.alloc(0x40, text.len() + 1)
+    Memory.copy_out(at, text.view_of(), text.len())
+    let _ = Native.send(hwnd, WM_COPYDATA, 0, CopyData { tag: SUMMON, size: text.len().to_u32(), address: at })
+    let _ = Memory.free(at)
+    false
+}
+
+/// Encrypts secrets for this Windows user, so a copied configuration file reveals nothing.
+shareable service Vault {
+    fn lock(plain: [u8]) -> Option<Vec<u8>>
+    fn unlock(sealed: [u8]) -> Option<Vec<u8>>
+}
+
+layer WindowsVault: Vault needs { Native, Memory } {
+    fn lock(plain: [u8]) -> Option<Vec<u8>> { through_dpapi(plain, true) }
+    fn unlock(sealed: [u8]) -> Option<Vec<u8>> { through_dpapi(sealed, false) }
+}
+
+fn through_dpapi(data: [u8], lock: bool) -> Option<Vec<u8>> needs { Native, Memory } {
+    let at = Memory.alloc(0x40, data.len() + 1)
+    if at == 0 { return .None }
+    Memory.copy_out(at, data, data.len())
+    let input = Blob { size: data.len().to_u32(), address: at }
+    let out = Blob {}
+    let ok = if lock { Native.protect(input, 0, 0, 0, 0, 1, mut out) } else { Native.unprotect(input, 0, 0, 0, 0, 1, mut out) }
+    Memory.copy_out(at, Vec.filled(data.len(), 0u8), data.len())
+    let _ = Memory.free(at)
+    if ok == 0 { return .None }
+    let size = out.size.to_u64()
+    let result: Vec<u8> = Vec.filled(size, 0)
+    Memory.copy_in(mut result, out.address, size)
+    let _ = Memory.free(out.address)
+    .Some(move result)
+}

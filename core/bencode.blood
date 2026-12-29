@@ -1,0 +1,100 @@
+/// The part of bencode that torrents need: writing strings and integers, and walking a value
+/// without copying it.
+namespace bloodrop.core
+
+const MAX_DEPTH: u64 = 16
+
+/// A byte range inside the parsed input.
+@derive(Copy, Eq)
+struct Span { from: u64, to: u64 }
+
+fn ben_bytes(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u64(s.len())
+    out.push_byte(':')
+    out.push_bytes(s)
+}
+
+fn ben_text(mut out: std.bytes.Bytes, s: str) { ben_bytes(mut out, s) }
+
+fn ben_uint(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte('i')
+    out.push_u64(n)
+    out.push_byte('e')
+}
+
+/// Reads digits up to `end`, leaving `at` after it.
+fn ben_digits(src: [u8], mut at: u64, end: u8) -> u64 fails { std.Malformed } {
+    let n: u64 = 0
+    let start = at
+    loop {
+        if at >= src.len() || at - start > 18 { fail std.Malformed { at } }
+        let b = src[at]
+        at += 1
+        if b == end { break }
+        if !std.text.is_ascii_digit(b) { fail std.Malformed { at } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if at == start + 1 { fail std.Malformed { at } }
+    n
+}
+
+/// Reads one byte string and returns where its contents are.
+fn ben_string(src: [u8], mut at: u64) -> Span fails { std.Malformed } {
+    let len = ben_digits(src, mut at, ':')?
+    if len > src.len() - at { fail std.Malformed { at } }
+    let from = at
+    at += len
+    Span { from, to: at }
+}
+
+/// Moves `at` past one complete value.
+fn ben_skip(src: [u8], mut at: u64, depth: u64 = 0) fails { std.Malformed } {
+    if at >= src.len() || depth > MAX_DEPTH { fail std.Malformed { at } }
+    let b = src[at]
+    if b == 'i' {
+        at += 1
+        if at < src.len() && src[at] == '-' { at += 1 }
+        let _ = ben_digits(src, mut at, 'e')?
+    } else if b == 'l' || b == 'd' {
+        at += 1
+        loop {
+            if at >= src.len() { fail std.Malformed { at } }
+            if src[at] == 'e' { at += 1; break }
+            if b == 'd' { let _ = ben_string(src, mut at)? }
+            ben_skip(src, mut at, depth + 1)?
+        }
+    } else {
+        let _ = ben_string(src, mut at)?
+    }
+}
+
+/// The raw value of `key` in the dictionary at the start of `src`.
+fn ben_find(src: [u8], key: str) -> Option<Span> fails { std.Malformed } {
+    if src.len() == 0 || src[0] != 'd' { fail std.Malformed { at: 0 } }
+    let at: u64 = 1
+    let found: Option<Span> = .None
+    loop {
+        if at >= src.len() { fail std.Malformed { at } }
+        if src[at] == 'e' { break }
+        let k = ben_string(src, mut at)?
+        let from = at
+        ben_skip(src, mut at, 1)?
+        if found is .None && std.slice.eq(src[k.from..k.to], key) { found = .Some(Span { from, to: at }) }
+    }
+    found
+}
+
+/// An unsigned integer stored under `key`; `None` when it is absent.
+fn ben_find_uint(src: [u8], key: str) -> Option<u64> fails { std.Malformed } {
+    let .Some(s) = ben_find(src, key)? else { return .None }
+    if src[s.from] != 'i' { fail std.Malformed { at: s.from } }
+    let at = s.from + 1
+    .Some(ben_digits(src, mut at, 'e')?)
+}
+
+/// The contents of a byte string stored under `key`; `None` when it is absent.
+fn ben_find_bytes(src: [u8], key: str) -> Option<Span> fails { std.Malformed } {
+    let .Some(s) = ben_find(src, key)? else { return .None }
+    let at = s.from
+    .Some(ben_string(src, mut at)?)
+}

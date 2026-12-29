@@ -1,0 +1,12 @@
+/// The web page that receives files, compiled to WebAssembly. `web/host.js` gives it the browser.
+Package {
+    name: "bloodrop.receiver"
+    deps: [
+        Dep { name: "bloodrop.core", caps: [] }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["page_*", "receiver_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

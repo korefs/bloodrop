@@ -1,0 +1,395 @@
+/// The P2P engine: one thread that answers browsers introduced by the trackers and sends them
+/// the shared files.
+namespace bloodrop.app
+
+const PEER_PREFIX: str = "-BD0200-"
+const MAX_PEERS: u64 = 64
+/// Stop queueing for a browser at the high mark; continue below the low one.
+const HIGH_WATER: i32 = 4194304
+const LOW_WATER: i32 = 1048576
+const MESSAGE: u64 = 65536
+const READ_AHEAD: u64 = 64
+const CONNECT_MS: u64 = 45000
+const LOST_MS: u64 = 15000
+const KEEP_ALIVE_MS: u64 = 60000
+const REPORT_MS: u64 = 500
+const MAX_INTERVAL_MS: u64 = 120000
+
+/// Everything that can wake the engine.
+enum Event {
+    Start { ticket: Ticket }
+    Stop { id: u64 }
+    Quit
+    TrackerUp { tracker: u64, socket: Socket }
+    TrackerDown { tracker: u64 }
+    TrackerText { tracker: u64, text: Vec<u8> }
+    Channel { pc: i32, dc: i32 }
+    State { pc: i32, state: i32 }
+    Gathered { pc: i32 }
+    Ready
+}
+
+/// A file ready to share: its metadata is computed and its link is known.
+struct Ticket {
+    id: u64
+    source: Source
+    info: bloodrop.core.Info
+    meta: Vec<u8>
+    hash: Vec<u8>
+}
+
+/// What the panel hears back.
+@derive(Eq)
+pub enum Report {
+    Hashing { id: u64, percent: u64 }
+    Sharing { id: u64, link: str }
+    Traffic { id: u64, peers: u64, sent: u64, speed: u64 }
+    Failed { id: u64, message: str }
+    Uploading { id: u64, percent: u64 }
+    Uploaded { id: u64, url: str }
+    UploadFailed { id: u64, message: str }
+    /// The encrypted Google authorization to keep.
+    Connected { sealed: str }
+    /// The end of a connection test or of a sign-in that failed; no error means success.
+    Checked { error: Option<str> }
+    /// The newer release, when there is one.
+    Update { tag: Option<str> }
+    UpdateFailed
+    Stopped
+}
+
+struct Share { ticket: Ticket, sent: u64 = 0, speed: u64 = 0, mark: u64 = 0, told: Option<Report> = .None }
+
+struct Conn {
+    share: u64
+    pc: i32
+    dc: i32 = -1
+    peer: bloodrop.core.SeedPeer
+    tracker: u64
+    to_peer: str
+    offer_id: str
+    out: std.bytes.Bytes
+    at: u64 = 0
+    born_ms: u64
+    sent_ms: u64
+    lost_ms: u64 = 0
+    open: bool = false
+    dead: bool = false
+}
+
+struct TrackerState { socket: Option<Socket> = .None, next_ms: u64 = 0, interval_ms: u64 = 120000 }
+
+linear struct Engine {
+    inbox: std.sync.Channel<Event>
+    ui: std.sync.Sink<Report>
+    post_box: u64
+    stun: u64
+    peer_id: Vec<u8>
+    shares: Vec<Share>
+    conns: Vec<Conn>
+    trackers: Vec<TrackerState>
+    buf: Vec<u8>
+}
+
+fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+fn new_peer_id() -> Vec<u8> needs { std.sys.Random } {
+    let id: Vec<u8> = []
+    id.push_str(PEER_PREFIX)
+    let noise = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => Vec.filled(12, 7) }
+    for b in noise { id.push('a' + b % 26) }
+    id
+}
+
+/// What an engine thread needs to start.
+linear struct EngineSeat { inbox: std.sync.Channel<Event>, ui: std.sync.Sink<Report> }
+
+/// Runs until `Quit`, then tells the trackers and closes every connection.
+fn run_engine(move seat: EngineSeat) needs { Rtc, RtcCallbacks, Memory, WinHttp, std.sys.Fs, std.sys.Random } {
+    let EngineSeat { inbox, ui } = move seat
+    let sink = inbox.sink()
+    let trackers: Vec<TrackerState> = []
+    for _ in bloodrop.core.TRACKERS { trackers.push(TrackerState {}) }
+    let post_box = match std.hot.try_box_new_shared(move sink) {
+        .Ok(handle) => handle
+        .Err(unused) => { std.sync.Sink.release(move unused); 0 }
+    }
+    let e = Engine {
+        inbox: move inbox, ui: move ui, post_box, stun: stun_list()
+        peer_id: new_peer_id(), shares: [], conns: [], trackers: move trackers, buf: Vec.filled(262145, 0)
+    }
+    let report_at = now_ms() + REPORT_MS
+    let running = true
+    while running {
+        match e.inbox.recv_timeout(e.patience() * 1000000) {
+            .Ok(first) => {
+                running = e.handle(move first)
+                while running && e.inbox.try_recv() is .Ok(more) { running = e.handle(move more) }
+            }
+            .Err(_) => {}
+        }
+        let now = now_ms()
+        for c in 0..e.conns.len() { e.pump(c, now) }
+        e.sweep(now)
+        e.announce_due(now)
+        if now >= report_at {
+            e.report(now - report_at + REPORT_MS)
+            report_at = now + REPORT_MS
+        }
+    }
+    e.shut_down()
+}
+
+/// How long to sleep: browsers waiting for data need a quick look, an idle engine does not.
+fn Engine.patience(e: Engine) -> u64 {
+    for c in e.conns { if c.at < c.out.len() { return 5 } }
+    if e.conns.len() > 0 { 100 } else { 500 }
+}
+
+fn Engine.handle(mut e: Engine, move event: Event) -> bool needs { Rtc, RtcCallbacks, WinHttp } {
+    match move event {
+        .Quit => return false
+        .Ready => {}
+        .Start { ticket } => {
+            for t in 0..e.trackers.len() { e.tell(t, ticket.hash, "started", 0) }
+            let link = bloodrop.core.share_link(ticket.hash, ticket.info.name)
+            let _ = e.ui.send(.Sharing { id: ticket.id, link })
+            e.shares.push(Share { ticket: move ticket })
+        }
+        .Stop { id } => e.stop(id)
+        .TrackerUp { tracker, socket } => {
+            e.trackers[tracker].socket = .Some(socket)
+            e.trackers[tracker].next_ms = 0
+        }
+        .TrackerDown { tracker } => {
+            if e.trackers[tracker].socket is .Some(s) { s.close() }
+            e.trackers[tracker].socket = .None
+        }
+        .TrackerText { tracker, text } => e.hear(tracker, text)
+        .Channel { pc, dc } => {
+            if e.find(pc) is .Some(c) {
+                e.conns[c].dc = dc
+                let _ = Rtc.on_available(dc, RtcCallbacks.ready())
+                let _ = Rtc.on_room(dc, RtcCallbacks.ready())
+                let _ = Rtc.set_room(dc, LOW_WATER)
+            }
+        }
+        .State { pc, state } => {
+            if e.find(pc) is .Some(c) {
+                if state == RTC_FAILED || state == RTC_CLOSED { e.conns[c].dead = true }
+                e.conns[c].lost_ms = if state == RTC_DISCONNECTED { now_ms() } else { 0 }
+            }
+        }
+        .Gathered { pc } => { if e.find(pc) is .Some(c) { e.reply(c) } }
+    }
+    true
+}
+
+fn Engine.find(e: Engine, pc: i32) -> Option<u64> { e.conns.find_index({ c => c.pc == pc }) }
+fn Engine.share_at(e: Engine, id: u64) -> Option<u64> { e.shares.find_index({ s => s.ticket.id == id }) }
+
+fn Engine.tell(e: Engine, tracker: u64, hash: [u8], event: str, uploaded: u64) needs { WinHttp } {
+    let .Some(s) = e.trackers[tracker].socket else { return }
+    let _ = s.send(bloodrop.core.announce(hash, e.peer_id, event, bloodrop.core.Totals { uploaded }, []))
+}
+
+/// Repeats announces so the trackers keep us listed and send new browsers.
+fn Engine.announce_due(mut e: Engine, now: u64) needs { WinHttp } {
+    for t in 0..e.trackers.len() {
+        if e.trackers[t].socket is .None || now < e.trackers[t].next_ms { continue }
+        let event = if e.trackers[t].next_ms == 0 { "started" } else { "" }
+        for s in e.shares { e.tell(t, s.ticket.hash, event, s.sent) }
+        e.trackers[t].next_ms = now + e.trackers[t].interval_ms
+    }
+}
+
+/// A tracker message. Offers name the file only by its hash, so each share gets a look.
+fn Engine.hear(mut e: Engine, tracker: u64, text: [u8]) needs { Rtc, RtcCallbacks } {
+    for s in 0..e.shares.len() {
+        match bloodrop.core.parse_tracker(text, e.shares[s].ticket.hash) {
+            .Offer { peer, offer_id, sdp } => e.accept(s, tracker, peer, offer_id, sdp)
+            .Interval { seconds } => {
+                e.trackers[tracker].interval_ms = std.num.max(std.num.min(seconds * 1000, MAX_INTERVAL_MS), 15000)
+            }
+            _ => continue
+        }
+        return
+    }
+}
+
+fn Engine.accept(mut e: Engine, s: u64, tracker: u64, to_peer: str, offer_id: str, sdp: str) needs { Rtc, RtcCallbacks } {
+    if e.conns.len() >= MAX_PEERS { return }
+    let pc = Rtc.create(RtcConfig { ice_servers: e.stun, ice_count: if e.stun == 0 { 0 } else { 2 } })
+    if pc < 0 { return }
+    Rtc.set_user(pc, e.post_box)
+    let _ = Rtc.on_channel(pc, RtcCallbacks.channel())
+    let _ = Rtc.on_state(pc, RtcCallbacks.state())
+    let _ = Rtc.on_gather(pc, RtcCallbacks.gather())
+    let now = now_ms()
+    let hash = e.shares[s].ticket.hash.clone()
+    e.conns.push(Conn {
+        share: e.shares[s].ticket.id, pc, peer: bloodrop.core.SeedPeer.new(hash, e.peer_id), tracker
+        to_peer: to_peer.clone(), offer_id: offer_id.clone(), out: std.bytes.Bytes.new(), born_ms: now, sent_ms: now
+    })
+    if Rtc.set_remote(pc, c_text(sdp), c_text("offer")) < 0 { e.conns[e.conns.len() - 1].dead = true }
+}
+
+/// Sends our answer once it lists every address we can be reached at.
+fn Engine.reply(mut e: Engine, c: u64) needs { Rtc, WinHttp } {
+    let n = Rtc.local(e.conns[c].pc, mut e.buf, 262144)
+    let .Some(s) = e.share_at(e.conns[c].share) else { return }
+    let .Some(socket) = e.trackers[e.conns[c].tracker].socket else { return }
+    if n <= 1 { return }
+    let sdp = std.text.from_utf8_lossy(e.buf.view_of()[0..n.to_u64() - 1])
+    let _ = socket.send(bloodrop.core.answer(e.shares[s].ticket.hash, e.peer_id, e.conns[c].to_peer, e.conns[c].offer_id, sdp))
+}
+
+/// Moves data both ways for one browser until it would have to wait.
+fn Engine.pump(mut e: Engine, c: u64, now: u64) needs { Rtc, std.sys.Fs } {
+    if e.conns[c].dead || e.conns[c].dc < 0 { return }
+    let dc = e.conns[c].dc
+    if !e.conns[c].open {
+        if !Rtc.is_open(dc) { return }
+        e.conns[c].open = true
+    }
+    if Rtc.is_closed(dc) { e.conns[c].dead = true; return }
+    let .Some(s) = e.share_at(e.conns[c].share) else { e.conns[c].dead = true; return }
+    if !e.listen(c, s) { e.conns[c].dead = true; return }
+    let sent_before = e.shares[s].sent
+    while Rtc.buffered(dc) < HIGH_WATER {
+        if e.conns[c].at >= e.conns[c].out.len() {
+            if !e.load(c, s) { return }
+            if e.conns[c].out.len() == 0 { break }
+        }
+        let from = e.conns[c].at
+        let to = std.num.min(from + MESSAGE, e.conns[c].out.len())
+        if Rtc.send(dc, e.conns[c].out.view_range(from, to), (to - from).to_i32()) < 0 { e.conns[c].dead = true; return }
+        e.conns[c].at = to
+        e.conns[c].sent_ms = now
+    }
+    if e.shares[s].sent == sent_before && now > e.conns[c].sent_ms + KEEP_ALIVE_MS { e.conns[c].peer.keep_alive() }
+}
+
+fn Engine.listen(mut e: Engine, c: u64, s: u64) -> bool needs { Rtc } {
+    loop {
+        let size: i32 = 262144
+        if Rtc.receive(e.conns[c].dc, mut e.buf, mut size) != 0 { return true }
+        let n = (if size < 0 { -size } else { size }).to_u64()
+        try {
+            e.conns[c].peer.feed(e.buf.view_of()[0..n], e.shares[s].ticket.info, e.shares[s].ticket.meta)?
+        } catch { std.Malformed { .. } => return false }
+    }
+}
+
+/// Fills the connection's output with replies and the next blocks it asked for.
+fn Engine.load(mut e: Engine, c: u64, s: u64) -> bool needs { std.sys.Fs } {
+    let blocks: Vec<bloodrop.core.Block> = []
+    let ranges: Vec<(u64, u64)> = []
+    while blocks.len() < READ_AHEAD && e.conns[c].peer.next_block() is .Some(b) {
+        ranges.push((b.index * bloodrop.core.PIECE + b.begin, b.length))
+        blocks.push(b)
+    }
+    if blocks.len() > 0 {
+        let data = e.shares[s].ticket.source.read_all(ranges) catch {
+            Unreadable { message } => {
+                let id = e.shares[s].ticket.id
+                let _ = e.ui.send(.Failed { id, message })
+                e.stop_marked(id)
+                return false
+            }
+        }
+        let at: u64 = 0
+        for b in blocks {
+            e.conns[c].peer.send_block(b, data.view_range(at, at + b.length))
+            at += b.length
+        }
+        e.shares[s].sent += at
+    }
+    e.conns[c].out = e.conns[c].peer.take_out()
+    e.conns[c].at = 0
+    true
+}
+
+/// Ends a share whose file is gone. Its connections close on the next sweep.
+fn Engine.stop_marked(mut e: Engine, id: u64) {
+    for c in 0..e.conns.len() { if e.conns[c].share == id { e.conns[c].dead = true } }
+    e.shares.retain({ s => s.ticket.id != id })
+}
+
+fn Engine.stop(mut e: Engine, id: u64) needs { Rtc, WinHttp } {
+    if e.share_at(id) is .Some(s) {
+        for t in 0..e.trackers.len() { e.tell(t, e.shares[s].ticket.hash, "stopped", e.shares[s].sent) }
+    }
+    e.stop_marked(id)
+    e.sweep(now_ms())
+}
+
+/// Closes connections that ended, failed or never opened.
+fn Engine.sweep(mut e: Engine, now: u64) needs { Rtc } {
+    let c: u64 = 0
+    while c < e.conns.len() {
+        let slow = !e.conns[c].open && now > e.conns[c].born_ms + CONNECT_MS
+        let lost = e.conns[c].lost_ms > 0 && now > e.conns[c].lost_ms + LOST_MS
+        if !(e.conns[c].dead || slow || lost) { c += 1; continue }
+        let _ = Rtc.destroy(e.conns[c].pc)
+        let _ = try e.conns.swap_remove(c)
+    }
+}
+
+fn Engine.report(mut e: Engine, elapsed_ms: u64) {
+    for s in 0..e.shares.len() {
+        let id = e.shares[s].ticket.id
+        let sent = e.shares[s].sent
+        let rate = (sent - e.shares[s].mark) * 1000 / elapsed_ms
+        // A moving average keeps the number readable.
+        let speed = (e.shares[s].speed + rate) / 2
+        e.shares[s].speed = if rate == 0 && speed < 1024 { 0 } else { speed }
+        e.shares[s].mark = sent
+        let news = Report.Traffic { id, peers: e.peers(id), sent, speed: e.shares[s].speed }
+        if e.shares[s].told != .Some(news.clone()) {
+            e.shares[s].told = .Some(news.clone())
+            let _ = e.ui.send(move news)
+        }
+    }
+}
+
+/// People downloading a share. The same browser may come through both trackers.
+fn Engine.peers(e: Engine, id: u64) -> u64 {
+    let seen: Vec<str> = []
+    for c in e.conns { if c.share == id && c.open && !seen.contains(c.to_peer) { seen.push(c.to_peer.clone()) } }
+    seen.len()
+}
+
+fn Engine.shut_down(move e: Engine) needs { Rtc, WinHttp } {
+    for s in e.shares { for t in 0..e.trackers.len() { e.tell(t, s.ticket.hash, "stopped", s.sent) } }
+    for c in e.conns { let _ = Rtc.destroy(c.pc) }
+    let _ = e.ui.send(.Stopped)
+    let Engine { inbox, ui, post_box, .. } = move e
+    match std.hot.try_box_into_inner<std.sync.Sink<Event>>(post_box) {
+        .Some(sink) => std.sync.Sink.release(move sink)
+        .None => {}
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Sink.release(move ui)
+}
+
+linear struct TrackerSeat { tracker: u64, inbox: std.sync.Sink<Event> }
+
+/// Keeps one tracker connected for as long as the process lives.
+fn run_tracker(move seat: TrackerSeat) needs { WinHttp, std.sys.Clock } {
+    let TrackerSeat { tracker, inbox } = move seat
+    let wait: i64 = 2
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        if (try ws_connect(bloodrop.core.TRACKERS[tracker])) is .Ok(socket) {
+            wait = 2
+            if inbox.send(.TrackerUp { tracker, socket }).is_err() { break }
+            while socket.receive(mut buf) is .Some(text) { let _ = inbox.send(.TrackerText { tracker, text }) }
+            // The engine closes the socket, since it may be sending through it.
+            if inbox.send(.TrackerDown { tracker }).is_err() { break }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: wait * 1000000000 })
+        wait = std.num.min(wait * 2, 60)
+    }
+    std.sync.Sink.release(move inbox)
+}

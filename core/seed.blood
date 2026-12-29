@@ -1,0 +1,92 @@
+/// The sending side of one connection. It holds no file data: the caller reads each requested
+/// block from disk and hands it over.
+namespace bloodrop.core
+
+const MAX_QUEUE: u64 = 2048
+
+pub struct SeedPeer {
+    hash: Vec<u8>
+    dec: Decoder = Decoder {}
+    out: std.bytes.Bytes
+    queue: Vec<Block> = []
+    head: u64 = 0
+    /// Extension number the peer chose for metadata; zero until it says so.
+    ext: u8 = 0
+    shaken: bool = false
+}
+
+pub fn SeedPeer.new(hash: [u8], peer_id: [u8]) -> SeedPeer {
+    let out = std.bytes.Bytes.new()
+    put_handshake(mut out, hash, peer_id)
+    SeedPeer { hash: hash.to_vec(), out: move out }
+}
+
+/// Handles bytes from the peer. A failure means the connection must be closed.
+pub fn SeedPeer.feed(mut p: SeedPeer, bytes: [u8], info: Info, meta: [u8]) fails { std.Malformed } {
+    p.dec.feed(bytes)
+    while p.dec.next()? is .Some(m) {
+        match m {
+            .Handshake { hash } => {
+                if hash != p.hash { fail std.Malformed { at: 0 } }
+                p.shaken = true
+                put_ext_handshake(mut p.out, meta.len())
+                put_full_bitfield(mut p.out, info.count())
+            }
+            .Interested => put_simple(mut p.out, UNCHOKE)
+            .Request { block } => {
+                let size = info.size_of(block.index)
+                if block.length == 0 || block.length > MAX_BLOCK || block.begin + block.length > size { fail std.Malformed { at: 0 } }
+                if p.queue.len() - p.head >= MAX_QUEUE { fail std.Malformed { at: 0 } }
+                p.queue.push(block)
+            }
+            .Cancel { block } => {
+                let i = p.head
+                while i < p.queue.len() {
+                    if p.queue[i] == block { let _ = try p.queue.remove(i) } else { i += 1 }
+                }
+            }
+            .Extended { id, payload } => {
+                if id == 0 {
+                    let (ext, _) = read_ext_handshake(payload)?
+                    p.ext = ext
+                } else if id == OUR_METADATA && p.ext != 0 {
+                    p.answer_metadata(payload, meta)?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn SeedPeer.answer_metadata(mut p: SeedPeer, payload: [u8], meta: [u8]) fails { std.Malformed } {
+    if ben_find_uint(payload, "msg_type")? != .Some(0) { return }
+    let piece = ben_find_uint(payload, "piece")? ?? 0
+    if piece >= pieces_for(meta.len(), BLOCK) {
+        put_metadata(mut p.out, p.ext, 2, piece, 0, [])
+        return
+    }
+    let from = piece * BLOCK
+    let to = std.num.min(from + BLOCK, meta.len())
+    put_metadata(mut p.out, p.ext, 1, piece, meta.len(), meta[from..to])
+}
+
+/// The next block the peer is waiting for.
+pub fn SeedPeer.next_block(mut p: SeedPeer) -> Option<Block> {
+    if p.head >= p.queue.len() {
+        p.queue.clear()
+        p.head = 0
+        return .None
+    }
+    let b = p.queue[p.head]
+    p.head += 1
+    .Some(b)
+}
+
+pub fn SeedPeer.send_block(mut p: SeedPeer, b: Block, data: [u8]) {
+    put_piece(mut p.out, b.index, b.begin, data)
+}
+
+pub fn SeedPeer.keep_alive(mut p: SeedPeer) { p.out.push_u32_be(0) }
+
+/// Bytes waiting to be sent, leaving none behind.
+pub fn SeedPeer.take_out(mut p: SeedPeer) -> std.bytes.Bytes { std.mem.replace(mut p.out, std.bytes.Bytes.new()) }

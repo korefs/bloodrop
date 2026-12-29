@@ -1,0 +1,22 @@
+:root { color-scheme: dark; font: 16px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #f1f5f4; background: #101416; --blood: #ff6b72; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 32px 20px; }
+main { width: min(100%, 430px); min-width: 0; text-align: center; }
+.brand { display: inline-flex; gap: 9px; align-items: center; font-size: 21px; font-weight: 650; letter-spacing: -.03em; }
+section { margin: 32px auto 20px; border-block: 1px solid #30383b; padding: 48px 10px 32px; }
+.signal { margin: 8px auto 40px; display: grid; place-items: center; border-radius: 50%; width: 72px; height: 72px; background: #40222a; color: var(--blood); outline: 1px solid #4b2b33; outline-offset: 10px; box-shadow: 0 0 0 22px #1f1719; }
+.signal svg { display: none; width: 34px; height: 34px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+[data-phase='0'] [data-for~='0'], [data-phase='1'] [data-for~='1'], [data-phase='2'] [data-for~='2'], [data-phase='3'] [data-for~='3'], [data-phase='4'] [data-for~='4'], [data-phase='5'] [data-for~='5'] { display: block; }
+@media (prefers-reduced-motion: no-preference) { [data-phase='2'] .signal, [data-phase='3'] .signal { animation: pulse 1.5s ease-out infinite alternate; } }
+@keyframes pulse { to { outline-offset: 22px; background: #5a2a34; } }
+h1 { margin: 0 0 10px; font-size: clamp(26px, 6vw, 32px); line-height: 1.2; letter-spacing: -.035em; }
+#name { overflow-wrap: anywhere; color: var(--blood); font-weight: 500; }
+p { color: #b6c1c1; margin: 16px auto 26px; max-width: 36ch; font-variant-numeric: tabular-nums; }
+progress { display: none; width: 100%; margin-top: 20px; accent-color: var(--blood); }
+[data-phase='3'] progress { display: block; }
+button, a { cursor: pointer; display: block; background: var(--blood); color: #2b0508; width: 100%; border: 0; border-radius: 12px; font: inherit; font-weight: 650; padding: 14px; text-decoration: none; transition: filter .16s; }
+[data-phase='2'] button, [data-phase='3'] button { background: #293233; color: white; }
+button:hover, a:hover { filter: brightness(1.09); }
+:focus-visible { outline: 2px solid var(--blood); outline-offset: 4px; }
+footer { font-size: 13px; color: #9fadae; padding-inline: 10px; }

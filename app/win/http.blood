@@ -1,0 +1,220 @@
+/// HTTPS and WebSocket through WinHTTP, so certificates and proxies follow Windows settings.
+namespace bloodrop.app
+
+shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn timeouts(h: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn set_option(h: u64, option: u32, mut value: u32, size: u32) -> i32 = "WinHttpSetOption"
+    fn upgrade_option(h: u64, option: u32, none: u64, size: u32) -> i32 = "WinHttpSetOption"
+    fn send(h: u64, @ptr headers: [u16], headers_len: u32, body: u64, body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn write(h: u64, @ptr data: [u8], len: u32, mut written: u32) -> i32 = "WinHttpWriteData"
+    fn finish(h: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query_number(h: u64, info: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn query_text(h: u64, info: u32, name: u64, @ptr mut value: [u16], mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(h: u64, @ptr mut data: [u8], len: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(h: u64) -> i32 = "WinHttpCloseHandle"
+    fn ws_upgrade(request: u64, context: u64) -> u64 = "WinHttpWebSocketCompleteUpgrade"
+    fn ws_send(ws: u64, kind: u32, @ptr data: [u8], len: u32) -> u32 = "WinHttpWebSocketSend"
+    fn ws_receive(ws: u64, @ptr mut data: [u8], len: u32, mut got: u32, mut kind: u32) -> u32 = "WinHttpWebSocketReceive"
+}
+
+const AGENT: str = "Bloodrop/2.0"
+const AUTOMATIC_PROXY: u32 = 4
+const FLAG_SECURE: u32 = 0x0080_0000
+/// Addresses arrive already escaped, and signatures cover them exactly as written.
+const FLAG_KEEP_ESCAPES: u32 = 0xc0
+const OPTION_RECEIVE_TIMEOUT: u32 = 6
+const OPTION_DISABLE_FEATURE: u32 = 63
+const OPTION_UPGRADE: u32 = 114
+const QUERY_STATUS: u32 = 0x2000_0013
+const QUERY_LOCATION: u32 = 33
+const MAX_RESPONSE: u64 = 4194304
+const CHUNK: u64 = 262144
+
+struct HttpError { message: str }
+
+/// A NUL-terminated UTF-16 string for the `W` functions of Windows.
+fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+/// Text up to the first NUL in a UTF-16 buffer.
+fn from_wide(w: [u16]) -> str {
+    let n = w.find_index({ u => u == 0 }) ?? w.len()
+    std.sys.utf16_slice_to_utf8(w[0..n]) catch { std.sys.Utf16Invalid { .. } => "" }
+}
+
+/// Where a request goes. Plain HTTP is only accepted for this computer, which tests use.
+struct Target { host: str, port: u16, path: str, secure: bool }
+
+fn target_of(url: str) -> Target fails { HttpError } {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => fail HttpError { message: "Endereço inválido." } }
+    let secure = u.scheme == "https" || u.scheme == "wss"
+    let local = u.host == "127.0.0.1" || u.host == "localhost"
+    if u.host.is_empty() || !(secure || local) { fail HttpError { message: "O endereço precisa usar HTTPS." } }
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    if u.query is .Some(q) { path.push("?$q") }
+    Target { host: u.host.clone(), port: u.port ?? (if secure { 443 } else { 80 }), path, secure }
+}
+
+/// The three WinHTTP handles behind one exchange.
+@derive(Copy)
+struct Exchange { session: u64, connection: u64, request: u64 }
+
+fn Exchange.close(x: Exchange) needs { WinHttp } {
+    for h in [x.request, x.connection, x.session] { if h != 0 { let _ = WinHttp.close(h) } }
+}
+
+fn open_exchange(t: Target, method: str) -> Exchange needs { WinHttp } fails { HttpError } {
+    let session = WinHttp.open(wide(AGENT), AUTOMATIC_PROXY, 0, 0, 0)
+    if session == 0 { fail HttpError { message: "O Windows não abriu a conexão." } }
+    let _ = WinHttp.timeouts(session, 10000, 10000, 60000, 60000)
+    let connection = WinHttp.connect(session, wide(t.host), t.port, 0)
+    let request = if connection == 0 { 0 } else {
+        WinHttp.request(connection, wide(method), wide(t.path), 0, 0, 0, FLAG_KEEP_ESCAPES | (if t.secure { FLAG_SECURE } else { 0 }))
+    }
+    let x = Exchange { session, connection, request }
+    if request == 0 { x.close(); fail HttpError { message: "O Windows não abriu a conexão." } }
+    x
+}
+
+/// What to send. A file is read while it is sent, between `head` and `tail`.
+enum Body {
+    Empty
+    Data { data: Vec<u8> }
+    File { head: Vec<u8>, source: Source, tail: Vec<u8> }
+}
+
+struct Request {
+    method: str = "GET"
+    url: str
+    headers: Vec<str> = []
+    body: Body = .Empty
+}
+
+struct Response { status: u32, location: str, body: Vec<u8> }
+
+fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// Sends a request and reads the whole answer, without following redirects: credentials must
+/// never go to an address the server picked. `progress` gets the bytes sent and stops the
+/// transfer by returning `false`.
+fn exchange(r: Request, progress: u64 -> bool) -> Response needs { WinHttp, std.sys.Fs } fails { HttpError } {
+    let t = target_of(r.url)?
+    let x = open_exchange(t, r.method)?
+    defer x.close()
+    let no_redirects: u32 = 2
+    let _ = WinHttp.set_option(x.request, OPTION_DISABLE_FEATURE, mut no_redirects, 4)
+    let total: u64 = match r.body {
+        .Empty => 0
+        .Data { data } => data.len()
+        .File { head, source, tail } => head.len() + source.size + tail.len()
+    }
+    // WinHTTP takes a 32-bit size, so larger bodies announce theirs in the header.
+    let lines = std.text.join(r.headers, "\r\n")
+    if total > 0 || r.method == "POST" || r.method == "PUT" { lines.push("\r\nContent-Length: $total") }
+    let headers = wide(lines.trim())
+    let announced: u32 = if total < 0xffff_ffff { total.to_u32() } else { 0 }
+    if WinHttp.send(x.request, headers, 0xffff_ffff, 0, 0, announced, 0) == 0 { fail HttpError { message: "Sem conexão com o servidor." } }
+    let sent: u64 = 0
+    match r.body {
+        .Empty => {}
+        .Data { data } => write_part(x.request, data, mut sent, progress)?
+        .File { head, source, tail } => {
+            write_part(x.request, head, mut sent, progress)?
+            let at: u64 = 0
+            while at < source.size {
+                let n = std.num.min(CHUNK, source.size - at)
+                let part = source.read(at, n) catch { Unreadable { message } => fail HttpError { message } }
+                write_part(x.request, part.view_of(), mut sent, progress)?
+                at += n
+            }
+            write_part(x.request, tail, mut sent, progress)?
+        }
+    }
+    if WinHttp.finish(x.request, 0) == 0 { fail HttpError { message: "O servidor não respondeu." } }
+    let status: u32 = 0
+    let size: u32 = 4
+    let _ = WinHttp.query_number(x.request, QUERY_STATUS, 0, mut status, mut size, 0)
+    let place: Vec<u16> = Vec.filled(2048, 0)
+    let place_size: u32 = 4094
+    let found = WinHttp.query_text(x.request, QUERY_LOCATION, 0, mut place, mut place_size, 0)
+    Response { status, location: if found != 0 { from_wide(place) } else { "" }, body: read_body(x.request)? }
+}
+
+fn write_part(request: u64, data: [u8], mut sent: u64, progress: u64 -> bool) needs { WinHttp } fails { HttpError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + CHUNK, data.len())
+        let written: u32 = 0
+        if WinHttp.write(request, data[at..to], (to - at).to_u32(), mut written) == 0 || written == 0 {
+            fail HttpError { message: "O envio foi interrompido." }
+        }
+        at += written.to_u64()
+        sent += written.to_u64()
+        if !progress(sent) { fail HttpError { message: "Envio cancelado." } }
+    }
+}
+
+fn read_body(request: u64) -> Vec<u8> needs { WinHttp } fails { HttpError } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let got: u32 = 0
+        if WinHttp.read(request, mut buf, 65536, mut got) == 0 { fail HttpError { message: "A resposta foi interrompida." } }
+        if got == 0 { return out }
+        if out.len() + got.to_u64() > MAX_RESPONSE { fail HttpError { message: "Resposta grande demais." } }
+        out.push_bytes(buf.view_of()[0..got.to_u64()])
+    }
+}
+
+/// An open WebSocket. One thread may receive while another sends.
+@derive(Copy)
+struct Socket { session: u64, connection: u64, ws: u64 }
+
+fn Socket.close(s: Socket) needs { WinHttp } {
+    for h in [s.ws, s.connection, s.session] { let _ = WinHttp.close(h) }
+}
+
+fn ws_connect(url: str) -> Socket needs { WinHttp } fails { HttpError } {
+    let t = target_of(url)?
+    let x = open_exchange(t, "GET")?
+    if WinHttp.upgrade_option(x.request, OPTION_UPGRADE, 0, 0) != 0
+        && WinHttp.send(x.request, wide(""), 0, 0, 0, 0, 0) != 0
+        && WinHttp.finish(x.request, 0) != 0 {
+        // Trackers stay silent between announces, so an idle socket is not an error.
+        let forever: u32 = 0
+        let _ = WinHttp.set_option(x.request, OPTION_RECEIVE_TIMEOUT, mut forever, 4)
+        let ws = WinHttp.ws_upgrade(x.request, 0)
+        if ws != 0 {
+            let _ = WinHttp.close(x.request)
+            return Socket { session: x.session, connection: x.connection, ws }
+        }
+    }
+    x.close()
+    fail HttpError { message: "Tracker indisponível." }
+}
+
+fn Socket.send(s: Socket, text: str) -> bool needs { WinHttp } {
+    let data = std.text.into_bytes(text.clone())
+    WinHttp.ws_send(s.ws, 2, data.view_of(), data.len().to_u32()) == 0
+}
+
+/// Waits for one whole message; `None` once the connection is over.
+fn Socket.receive(s: Socket, mut buf: Vec<u8>) -> Option<Vec<u8>> needs { WinHttp } {
+    let out: Vec<u8> = []
+    let room = buf.len().to_u32()
+    loop {
+        let got: u32 = 0
+        let kind: u32 = 0
+        if WinHttp.ws_receive(s.ws, mut buf, room, mut got, mut kind) != 0 || kind == 4 { return .None }
+        out.push_bytes(buf.view_of()[0..got.to_u64()])
+        if out.len() > MAX_RESPONSE { return .None }
+        if kind == 0 || kind == 2 { return .Some(move out) }
+    }
+}

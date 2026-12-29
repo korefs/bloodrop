@@ -1,0 +1,242 @@
+/// Uploads a copy to the provider that the user chose and returns its public link.
+namespace bloodrop.app
+
+/// Where each service lives. Tests point these at this computer.
+struct Services {
+    zero: str = "https://0x0.st"
+    google_page: str = "https://accounts.google.com/o/oauth2/v2/auth"
+    google_token: str = "https://oauth2.googleapis.com/token"
+    google_api: str = "https://www.googleapis.com"
+    releases: str = "https://api.github.com/repos/korefs/fastdrop/releases/latest"
+}
+
+const SIGN_IN_MS: u64 = 180000
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DriveAccount { client_id: str, client_secret: str, refresh_token: str }
+
+@derive(std.Json)
+struct Tokens { access_token: str = "", refresh_token: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DriveFile { id: str = "", web_view_link: str = "" }
+
+@derive(std.Json)
+struct Release { tag_name: str = "" }
+
+fn upload(path: str, p: Provider, c: Config, at: Services, progress: u64 -> bool) -> str
+    needs { WinHttp, Vault, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HttpError } {
+    let source = Source.open(path) catch { Unreadable { message } => fail HttpError { message } }
+    match p {
+        .Zero => upload_zero(source, at, { sent => progress(percent_of(sent, source.size)) })?
+        .Drive => upload_drive(source, c, at, { sent => progress(percent_of(sent, source.size)) })?
+        .Generic => upload_s3(source, c.generic ?? S3 {}, { sent => progress(percent_of(sent, source.size)) })?
+        .Supabase => upload_s3(source, c.supabase ?? S3 {}, { sent => progress(percent_of(sent, source.size)) })?
+    }
+}
+
+fn percent_of(sent: u64, size: u64) -> u64 { std.num.min(sent / (size / 100 + 1), 99) }
+
+fn upload_zero(source: Source, at: Services, progress: u64 -> bool) -> str needs { WinHttp, std.sys.Fs, std.sys.Random } fails { HttpError } {
+    let boundary = "bloodrop-${random_hex(16)?}"
+    let (head, tail) = bloodrop.core.form_edges(boundary, base_name(source.path))
+    let r = exchange(Request {
+        method: "POST", url: at.zero.clone(), headers: ["Content-Type: multipart/form-data; boundary=$boundary"]
+        body: .File { head: std.bytes.of_str(head), source: source.clone(), tail: std.bytes.of_str(tail) }
+    }, progress)?
+    let url = r.text().trim().clone()
+    if !r.ok() || !url.starts_with("${at.zero}/") || url.contains("\n") { fail HttpError { message: "O 0x0.st recusou o arquivo." } }
+    url
+}
+
+fn no_slash(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
+/// Checks a configuration and gives what signing needs, with the public address of the bucket.
+fn s3_bucket(s: S3) -> (bloodrop.core.Bucket, str) fails { HttpError } {
+    if s.bucket == "" || s.access_key_id == "" || s.secret_access_key == "" { fail HttpError { message: "Preencha todos os campos obrigatórios." } }
+    let supabase = s.project_id != ""
+    let endpoint = if supabase { "https://${s.project_id}.supabase.co/storage/v1/s3" } else { no_slash(s.endpoint) }
+    let valid_id = std.bytes.of_str(s.project_id).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' })
+    if !valid_id { fail HttpError { message: "Identificador do projeto inválido." } }
+    let _ = target_of(endpoint)?
+    let base = if s.public_url_base != "" { no_slash(s.public_url_base) }
+        else if supabase { "https://${s.project_id}.supabase.co/storage/v1/object/public/${s.bucket}" }
+        else { "$endpoint/${s.bucket}" }
+    let _ = target_of(base)?
+    let zone = if s.zone == "" { "us-east-1" } else { s.zone.clone() }
+    (bloodrop.core.Bucket {
+        endpoint, zone, name: s.bucket.clone(), access_key: s.access_key_id.clone(), secret_key: s.secret_access_key.clone()
+        in_path: supabase || s.force_path_style
+    }, base)
+}
+
+fn upload_s3(source: Source, s: S3, progress: u64 -> bool) -> str needs { WinHttp, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HttpError } {
+    let (bucket, base) = s3_bucket(s)?
+    let key = "${random_hex(16)?}-${base_name(source.path)}"
+    // Supabase has no per-object permissions; its buckets are public or not.
+    let extra: Vec<(str, str)> = if s.project_id == "" { [("x-amz-acl", "public-read")] } else { [] }
+    let r = s3_call(bucket, "PUT", key, extra, .File { head: [], source: source.clone(), tail: [] }, progress)?
+    if !r.ok() { fail HttpError { message: s3_refusal(r) } }
+    "$base/${bloodrop.core.escape(key)}"
+}
+
+fn s3_call(b: bloodrop.core.Bucket, method: str, key: str, extra: [(str, str)], move body: Body, progress: u64 -> bool) -> Response
+    needs { WinHttp, std.sys.Fs, std.sys.Clock } fails { HttpError } {
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let signed = bloodrop.core.sign(b, method, key, stamp, bloodrop.core.UNSIGNED, extra) catch {
+        std.Malformed { .. } => fail HttpError { message: "Endereço inválido." }
+    }
+    exchange(Request { method: method.clone(), url: signed.url, headers: signed.headers, body: move body }, progress)?
+}
+
+fn s3_refusal(r: Response) -> str {
+    if r.status == 403 || r.status == 401 { return "O armazenamento negou o acesso. Confira as chaves e as permissões." }
+    if r.status == 404 { return "O bucket não foi encontrado." }
+    "O armazenamento recusou o pedido (código ${r.status})."
+}
+
+/// Proves that the settings work, writing and deleting a tiny object when the keys cannot look at
+/// the bucket itself.
+fn test_s3(s: S3) needs { WinHttp, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HttpError } {
+    let (bucket, _) = s3_bucket(s)?
+    if s3_call(bucket, "HEAD", "", [], .Empty, { _ => true })?.ok() { return }
+    let key = "bloodrop-test-${random_hex(8)?}.txt"
+    let put = s3_call(bucket, "PUT", key, [], .Data { data: b"ok".to_vec() }, { _ => true })?
+    if !put.ok() { fail HttpError { message: s3_refusal(put) } }
+    let gone = s3_call(bucket, "DELETE", key, [], .Empty, { _ => true })?
+    if !gone.ok() { fail HttpError { message: "Conectado, mas sem permissão para apagar o arquivo de teste." } }
+}
+
+fn ask_token(at: Services, pairs: [(str, str)]) -> Tokens needs { WinHttp, std.sys.Fs } fails { HttpError } {
+    let r = exchange(Request {
+        method: "POST", url: at.google_token.clone(), headers: ["Content-Type: application/x-www-form-urlencoded"]
+        body: .Data { data: std.bytes.of_str(bloodrop.core.form(pairs)) }
+    }, { _ => true })?
+    if !r.ok() { fail HttpError { message: "O Google recusou a autorização. Conecte o Drive novamente." } }
+    read_json<Tokens>(r)?
+}
+
+fn read_json<T: std.Json>(r: Response) -> T fails { HttpError } {
+    std.json.decode_bytes<T>(r.body) catch { std.json.Bad { .. } => fail HttpError { message: "Resposta inesperada do servidor." } }
+}
+
+fn upload_drive(source: Source, c: Config, at: Services, progress: u64 -> bool) -> str needs { WinHttp, Vault, std.sys.Fs } fails { HttpError } {
+    let account = open_account(c)?
+    let token = ask_token(at, [
+        ("client_id", account.client_id), ("client_secret", account.client_secret)
+        ("refresh_token", account.refresh_token), ("grant_type", "refresh_token")
+    ])?.access_token
+    let auth = "Authorization: Bearer $token"
+    let json = "Content-Type: application/json; charset=UTF-8"
+    let about = "{\"name\":${std.json.encode(base_name(source.path))}}"
+    let session = exchange(Request {
+        method: "POST", url: "${at.google_api}/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink"
+        headers: [auth.clone(), json.clone(), "X-Upload-Content-Length: ${source.size}"], body: .Data { data: std.bytes.of_str(about) }
+    }, { _ => true })?
+    // The session address stands for the credentials, so it must belong to Google.
+    if !session.ok() || !session.location.starts_with("${at.google_api}/") { fail HttpError { message: "O Google Drive recusou o envio." } }
+    let sent = exchange(Request {
+        method: "PUT", url: session.location, headers: ["Content-Type: application/octet-stream"]
+        body: .File { head: [], source: source.clone(), tail: [] }
+    }, progress)?
+    if !sent.ok() { fail HttpError { message: "O Google Drive interrompeu o envio." } }
+    let file = read_json<DriveFile>(sent)?
+    if file.id == "" || !file.web_view_link.starts_with("https://") { fail HttpError { message: "O Google Drive não retornou o link." } }
+    let shared = exchange(Request {
+        method: "POST", url: "${at.google_api}/drive/v3/files/${bloodrop.core.escape(file.id)}/permissions", headers: [auth, json]
+        body: .Data { data: b"{\"role\":\"reader\",\"type\":\"anyone\",\"allowFileDiscovery\":false}".to_vec() }
+    }, { _ => true })?
+    if !shared.ok() { fail HttpError { message: "O arquivo foi enviado, mas o Google Drive não liberou o link." } }
+    file.web_view_link
+}
+
+fn open_account(c: Config) -> DriveAccount needs { Vault } fails { HttpError } {
+    let sealed = std.enc.base64_decode_vec(std.bytes.of_str(c.drive_account ?? ""), .Standard) catch { std.Malformed { .. } => [] }
+    let .Some(plain) = Vault.unlock(sealed) else { fail HttpError { message: "Conecte o Google Drive novamente." } }
+    std.json.decode_bytes<DriveAccount>(plain) catch { std.json.Bad { .. } => fail HttpError { message: "Conecte o Google Drive novamente." } }
+}
+
+/// Signs in with the browser and returns the encrypted authorization to keep.
+fn connect_drive(g: GoogleCredentials, at: Services, browse: str -> bool) -> str
+    needs { WinHttp, Vault, Native, std.sys.Net, std.sys.Fs, std.sys.Random } fails { HttpError } {
+    let state = random_hex(32)?
+    let verifier = random_hex(32)?
+    let (code, redirect) = wait_for_code(g.client_id, state, verifier, at, browse)?
+    let tokens = ask_token(at, [
+        ("client_id", g.client_id.clone()), ("client_secret", g.client_secret.clone()), ("code", code)
+        ("code_verifier", verifier), ("redirect_uri", redirect), ("grant_type", "authorization_code")
+    ])?
+    if tokens.refresh_token == "" { fail HttpError { message: "O Google não autorizou o acesso contínuo." } }
+    let account = DriveAccount { client_id: g.client_id.clone(), client_secret: g.client_secret.clone(), refresh_token: tokens.refresh_token }
+    let .Some(sealed) = Vault.lock(std.bytes.of_str(std.json.encode(account))) else { fail HttpError { message: "O Windows não protegeu a autorização." } }
+    std.enc.base64_str(sealed, .Standard)
+}
+
+/// Listens only on this computer until the browser brings the code or the time is over.
+fn wait_for_code(client: str, state: str, verifier: str, at: Services, browse: str -> bool) -> (str, str)
+    needs { Native, std.sys.Net } fails { HttpError } {
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let redirect = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        if !browse(bloodrop.core.sign_in_url(at.google_page, client, redirect, state, verifier)) {
+            fail HttpError { message: "Não foi possível abrir o navegador." }
+        }
+        let until = now_ms() + SIGN_IN_MS
+        while now_ms() < until {
+            match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(visitor) => {
+                    let answer = answer_browser(visitor, state)
+                    let _ = try std.sys.Net.close(move visitor)
+                    match answer {
+                        .Code { code } => return (code, redirect)
+                        .Denied => fail HttpError { message: "Autorização cancelada." }
+                        .Unrelated => {}
+                    }
+                }
+                .Err(_) => Native.sleep(50)
+            }
+        }
+        fail HttpError { message: "O tempo para autorizar acabou." }
+    } catch {
+        std.sys.IoError { .. } => fail HttpError { message: "O Windows não abriu uma porta local." }
+        _ => ?
+    }
+}
+
+/// Reads one request and answers it. Browsers also open connections that they never use.
+fn answer_browser(visitor: std.os.Fd, state: str) -> bloodrop.core.SignIn needs { Native, std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(visitor, true)
+    let data = std.bytes.Bytes.new()
+    let until = now_ms() + 2000
+    while now_ms() < until && data.len() < 16384 && !std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n") {
+        match (try std.sys.Net.recv(visitor, mut data)) {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(_) => Native.sleep(20)
+        }
+    }
+    let answer = bloodrop.core.read_sign_in(std.text.from_utf8_lossy(data.view_of()), state)
+    let (status, text) = if answer == .Unrelated { ("400 Bad Request", "") }
+        else { ("200 OK", "Volte ao Bloodrop para conferir a conexão. Você pode fechar esta aba.") }
+    let page = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${text.len()}\r\n\r\n$text"
+    let _ = try std.sys.Net.send(visitor, std.bytes.of_str(page))
+    let _ = try std.sys.Net.shutdown_write(visitor)
+    answer
+}
+
+/// The newest release when it is newer than this one.
+fn find_update(at: Services) -> Option<str> needs { WinHttp, std.sys.Fs } fails { HttpError } {
+    let r = exchange(release_request(at.releases), { _ => true })?
+    // GitHub answers this way after a repository changes its name.
+    if r.status >= 301 && r.status <= 308 && r.location.starts_with("https://api.github.com/") { r = exchange(release_request(r.location), { _ => true })? }
+    if !r.ok() { fail HttpError { message: "Não foi possível verificar atualizações." } }
+    let tag = read_json<Release>(r)?.tag_name
+    if bloodrop.core.is_newer(tag, VERSION) { .Some(tag) } else { .None }
+}
+
+fn release_request(url: str) -> Request { Request { url: url.clone(), headers: ["Accept: application/vnd.github+json"] } }
+
+fn random_hex(count: u64) -> str needs { std.sys.Random } fails { HttpError } {
+    std.enc.hex_str(std.sys.Random.bytes(count) catch { std.os.Errno { .. } => fail HttpError { message: "O Windows não gerou um identificador." } })
+}

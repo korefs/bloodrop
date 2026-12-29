@@ -1,0 +1,155 @@
+/// The threads behind the panel. They talk to it only through channels.
+namespace bloodrop.app
+
+/// Slow work that must not hold the panel or the P2P engine.
+enum Job {
+    Prepare { id: u64, path: str }
+    Upload { id: u64, path: str, provider: Provider, config: Config }
+    Connect { credentials: GoogleCredentials }
+    Test { settings: S3 }
+    CheckUpdate
+}
+
+const WORKERS: u64 = 3
+
+linear struct Backend {
+    ui: std.sync.Channel<Report>
+    engine: std.sync.Sink<Event>
+    jobs: std.sync.Sink<Job>
+    /// Items whose work should stop.
+    cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+linear struct WorkerSeat {
+    services: Services
+    jobs: std.sync.Shared<std.sync.Channel<Job>>
+    ui: std.sync.Sink<Report>
+    engine: std.sync.Sink<Event>
+    cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+}
+
+fn Backend.start(services: Services) -> Backend needs { std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, WinHttp, Vault, Native, Rtc, RtcCallbacks, Memory } {
+    let ui: std.sync.Channel<Report> = std.sync.Channel.unbounded()
+    let inbox: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let engine = inbox.sink()
+    let jobs = queue.sink()
+    let cancelled = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+
+    for tracker in 0..bloodrop.core.TRACKERS.len() {
+        let seat = TrackerSeat { tracker, inbox: engine.share() }
+        match std.sys.Thread.spawn(move seat, { move s => run_tracker(move s) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let TrackerSeat { inbox, .. } = move arg
+                std.sync.Sink.release(move inbox)
+            }
+        }
+    }
+    let shared = std.sync.Shared.new(move queue)
+    for _ in 0..WORKERS {
+        let seat = WorkerSeat { services: services.clone(), jobs: shared.share(), ui: ui.sink(), engine: engine.share(), cancelled: cancelled.share() }
+        match std.sys.Thread.spawn(move seat, { move s => run_worker(move s) }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                release_worker(move arg)
+            }
+        }
+    }
+    std.sync.Shared.release_with(move shared, { move ch => std.sync.Channel.release(move ch) })
+    let seat = EngineSeat { inbox: move inbox, ui: ui.sink() }
+    let run = std.sys.Thread.spawn(move seat, { move s => run_engine(move s) })
+    match move run {
+        .Ok(t) => threads.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let EngineSeat { inbox, ui } = move arg
+            std.sync.Channel.release(move inbox)
+            std.sync.Sink.release(move ui)
+        }
+    }
+    Backend { ui: move ui, engine: move engine, jobs: move jobs, cancelled: move cancelled, threads: move threads }
+}
+
+fn release_worker(move seat: WorkerSeat) {
+    let WorkerSeat { jobs, ui, engine, cancelled, .. } = move seat
+    std.sync.Shared.release_with(move jobs, { move ch => std.sync.Channel.release(move ch) })
+    std.sync.Sink.release(move ui)
+    std.sync.Sink.release(move engine)
+    std.sync.Shared.release_mutex(move cancelled)
+}
+
+/// Marks an item so its running job stops at the next step.
+fn Backend.cancel(b: Backend, id: u64) { b.cancelled.with_mutex() { mut ids => ids.push(id) } }
+
+fn WorkerSeat.is_cancelled(s: WorkerSeat, id: u64) -> bool { s.cancelled.with_mutex() { mut ids => ids.contains(id) } }
+
+fn run_worker(move seat: WorkerSeat) needs { WinHttp, Vault, Native, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    loop {
+        let next = seat.jobs.with() { ch => try ch.recv() }
+        match move next {
+            .Ok(job) => seat.run(move job)
+            .Err(_) => break
+        }
+    }
+    release_worker(move seat)
+}
+
+fn WorkerSeat.run(s: WorkerSeat, move job: Job) needs { WinHttp, Vault, Native, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match move job {
+        .Prepare { id, path } => {
+            let made = try make_ticket(id, path, { percent =>
+                let _ = s.ui.send(.Hashing { id, percent })
+                !s.is_cancelled(id)
+            })
+            match move made {
+                .Ok(.Some(ticket)) => { if !s.is_cancelled(id) { let _ = s.engine.send(.Start { ticket: move ticket }) } }
+                .Ok(.None) => {}
+                .Err(e) => { let _ = s.ui.send(.Failed { id, message: e.message }) }
+            }
+        }
+        .Upload { id, path, provider, config } => {
+            let shown: u64 = 0
+            let url = try upload(path, provider, config, s.services, { percent =>
+                if percent != shown { shown = percent; let _ = s.ui.send(.Uploading { id, percent }) }
+                true
+            })
+            let _ = s.ui.send(match move url { .Ok(url) => .Uploaded { id, url }, .Err(e) => .UploadFailed { id, message: e.message } })
+        }
+        .Connect { credentials } => {
+            let sealed = try connect_drive(credentials, s.services, { url => open_in_browser(url) })
+            let _ = s.ui.send(match move sealed { .Ok(sealed) => .Connected { sealed }, .Err(e) => .Checked { error: .Some(e.message) } })
+        }
+        .Test { settings } => {
+            let done = try test_s3(settings)
+            let _ = s.ui.send(match move done { .Ok(_) => .Checked { error: .None }, .Err(e) => .Checked { error: .Some(e.message) } })
+        }
+        .CheckUpdate => {
+            let found = try find_update(s.services)
+            let _ = s.ui.send(match move found { .Ok(tag) => .Update { tag }, .Err(_) => .UpdateFailed })
+        }
+    }
+}
+
+shareable extern service Exit { fn now(code: u32) = "ExitProcess" }
+
+/// Leaves the trackers, closes every connection and ends the process. The tracker threads are
+/// usually blocked on the network, so nothing waits for them.
+fn Backend.quit(move b: Backend) needs { Exit } {
+    let _ = b.engine.send(.Quit)
+    let until = now_ms() + 3000
+    while now_ms() < until {
+        if b.ui.recv_timeout(100000000) is .Ok(.Stopped) { break }
+    }
+    Exit.now(0)
+    let Backend { ui, engine, jobs, cancelled, threads } = move b
+    std.sync.Channel.release(move ui)
+    std.sync.Sink.release(move engine)
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move cancelled)
+    threads.drain_with({ move t => std.sys.Thread.join(move t) })
+}

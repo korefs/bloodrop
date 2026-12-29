@@ -1,0 +1,33 @@
+/// Reads a file once to compute the fingerprint of each piece and the link that identifies it.
+namespace bloodrop.app
+
+/// Builds the ticket for a file. `progress` gets a percentage and stops the work by returning
+/// `false`, which gives `None`.
+fn make_ticket(id: u64, path: str, progress: u64 -> bool) -> Option<Ticket> needs { std.sys.Fs, std.sys.Random } fails { Unreadable } {
+    let source = Source.open(path)?
+    let pieces: Vec<u8> = []
+    let at: u64 = 0
+    let shown: u64 = 0
+    // Four megabytes for each opening of the file keeps the overhead negligible.
+    let batch = bloodrop.core.PIECE * 16
+    while at < source.size {
+        let data = source.read(at, std.num.min(batch, source.size - at))?
+        let from: u64 = 0
+        while from < data.len() {
+            let to = std.num.min(from + bloodrop.core.PIECE, data.len())
+            pieces.push_bytes(std.crypto.sha1(data.view_range(from, to)))
+            from = to
+        }
+        at += data.len()
+        let percent = at / (source.size / 100 + 1)
+        if percent != shown {
+            shown = percent
+            if !progress(percent) { return .None }
+        }
+    }
+    let info = bloodrop.core.Info { name: base_name(path), length: source.size, piece_length: bloodrop.core.PIECE, pieces: move pieces }
+    let noise = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Unreadable { message: "O Windows não gerou um identificador." } }
+    let meta = info.encode(std.text.to_hex(noise))
+    let hash = std.crypto.sha1(meta).to_vec()
+    .Some(Ticket { id, source, info, meta, hash })
+}

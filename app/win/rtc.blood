@@ -1,0 +1,115 @@
+/// WebRTC data channels through libdatachannel. Its callbacks run on its own threads, so they
+/// only post a note to the engine, which does all the work on one thread.
+namespace bloodrop.app
+
+shareable extern service Rtc {
+    fn create(config: RtcConfig) -> i32 = "rtcCreatePeerConnection"
+    fn destroy(pc: i32) -> i32 = "rtcDeletePeerConnection"
+    fn set_user(id: i32, inbox: u64) = "rtcSetUserPointer"
+    fn on_channel(pc: i32, cb: std.ffi.CFn<fn(i32, i32, u64) -> ()>) -> i32 = "rtcSetDataChannelCallback"
+    fn on_state(pc: i32, cb: std.ffi.CFn<fn(i32, i32, u64) -> ()>) -> i32 = "rtcSetStateChangeCallback"
+    fn on_gather(pc: i32, cb: std.ffi.CFn<fn(i32, i32, u64) -> ()>) -> i32 = "rtcSetGatheringStateChangeCallback"
+    fn on_available(dc: i32, cb: std.ffi.CFn<fn(i32, u64) -> ()>) -> i32 = "rtcSetAvailableCallback"
+    fn on_room(dc: i32, cb: std.ffi.CFn<fn(i32, u64) -> ()>) -> i32 = "rtcSetBufferedAmountLowCallback"
+    fn set_room(dc: i32, amount: i32) -> i32 = "rtcSetBufferedAmountLowThreshold"
+    fn set_remote(pc: i32, @ptr sdp: [u8], @ptr kind: [u8]) -> i32 = "rtcSetRemoteDescription"
+    fn local(pc: i32, @ptr mut sdp: [u8], size: i32) -> i32 = "rtcGetLocalDescription"
+    fn is_open(dc: i32) -> bool = "rtcIsOpen"
+    fn is_closed(dc: i32) -> bool = "rtcIsClosed"
+    fn buffered(dc: i32) -> i32 = "rtcGetBufferedAmount"
+    fn send(dc: i32, @ptr data: [u8], size: i32) -> i32 = "rtcSendMessage"
+    fn receive(dc: i32, @ptr mut data: [u8], mut size: i32) -> i32 = "rtcReceiveMessage"
+}
+
+shareable extern service Memory {
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(address: u64) -> u64 = "LocalFree"
+    fn copy_out(to: u64, @ptr from: [u8], size: u64) = "RtlMoveMemory"
+    fn copy_in(@ptr mut to: [u8], from: u64, size: u64) = "RtlMoveMemory"
+}
+
+/// `rtcConfiguration`; zero means the library default everywhere.
+@repr(C)
+struct RtcConfig {
+    ice_servers: u64
+    ice_count: i32
+    proxy: u64 = 0
+    bind: u64 = 0
+    certificate: i32 = 0
+    cert_file: u64 = 0
+    key_file: u64 = 0
+    key_pass: u64 = 0
+    policy: i32 = 0
+    ice_tcp: bool = false
+    udp_mux: bool = false
+    manual: bool = false
+    media: bool = false
+    port_from: u16 = 0
+    port_to: u16 = 0
+    mtu: i32 = 0
+    max_message: i32 = 0
+    skip_fingerprint: bool = false
+}
+
+/// The public STUN servers WebTorrent uses, which tell each side its internet address.
+const STUN: [str; 2] = ["stun:stun.l.google.com:19302", "stun:global.stun.twilio.com:3478"]
+
+const RTC_FAILED: i32 = 4
+const RTC_CLOSED: i32 = 5
+const RTC_DISCONNECTED: i32 = 3
+const RTC_GATHERED: i32 = 2
+
+/// NUL-terminated UTF-8 for C.
+fn c_text(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(s)
+    v.push(0)
+    v
+}
+
+/// The STUN list as C wants it: an array of string pointers. It lives as long as the process.
+fn stun_list() -> u64 needs { Memory } {
+    let at = Memory.alloc(0x40, 512)
+    if at == 0 { return 0 }
+    let table = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    for s in STUN {
+        table.push_u64_le(at + 64 + text.len())
+        text.push_str(s)
+        text.push_byte(0)
+    }
+    Memory.copy_out(at, table.view_of(), table.len())
+    Memory.copy_out(at + 64, text.view_of(), text.len())
+    at
+}
+
+shareable extern service RtcCallbacks {
+    @c_symbol("bloodrop_on_channel")
+    fn channel() -> std.ffi.CFn<fn(i32, i32, u64) -> ()>
+    @c_symbol("bloodrop_on_state")
+    fn state() -> std.ffi.CFn<fn(i32, i32, u64) -> ()>
+    @c_symbol("bloodrop_on_gather")
+    fn gather() -> std.ffi.CFn<fn(i32, i32, u64) -> ()>
+    @c_symbol("bloodrop_on_ready")
+    fn ready() -> std.ffi.CFn<fn(i32, u64) -> ()>
+}
+
+@c_fn("bloodrop_on_channel")
+fn on_channel(pc: i32, dc: i32, inbox: u64) { post(inbox, .Channel { pc, dc }) }
+
+@c_fn("bloodrop_on_state")
+fn on_state(pc: i32, state: i32, inbox: u64) { post(inbox, .State { pc, state }) }
+
+@c_fn("bloodrop_on_gather")
+fn on_gather(pc: i32, state: i32, inbox: u64) { if state == RTC_GATHERED { post(inbox, .Gathered { pc }) } }
+
+@c_fn("bloodrop_on_ready")
+fn on_ready(_dc: i32, inbox: u64) { post(inbox, .Ready) }
+
+/// Hands an event to the engine. The inbox is lent to one thread at a time, for an instant.
+fn post(inbox: u64, event: Event) {
+    for _ in 0..100000 {
+        let sent = std.hot.try_with_box<std.sync.Sink<Event>, bool>(inbox) { sink => (sink.try_send(event.clone())).is_ok() }
+        if sent is .Some(_) { return }
+    }
+}

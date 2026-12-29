@@ -1,0 +1,127 @@
+/// What stays on this computer: preferences, provider settings and the list of files.
+namespace bloodrop.app
+
+const VERSION: str = "2.0.0"
+
+@derive(Eq, Copy)
+enum Provider { Drive, Generic, Supabase, Zero }
+
+const PROVIDERS: [Provider; 4] = [.Drive, .Generic, .Supabase, .Zero]
+
+/// The name in the configuration file.
+fn Provider.key(p: Provider) -> str {
+    match p { .Drive => "googledrive", .Generic => "s3_generic", .Supabase => "s3_supabase", .Zero => "0x0" }
+}
+
+fn Provider.label(p: Provider) -> str {
+    match p { .Drive => "Google Drive", .Generic => "S3 compatível", .Supabase => "Supabase", .Zero => "0x0.st" }
+}
+
+fn provider_of(key: Option<str>) -> Option<Provider> {
+    for p in PROVIDERS { if key == .Some(p.key()) { return .Some(p) } }
+    .None
+}
+
+/// One entry of the list, as saved between runs.
+@derive(std.Json, Eq)
+struct Saved {
+    path: str
+    name: str = ""
+    state: str = "stopped"
+    @std.Json(omit_empty: true) url: Option<str> = .None
+    @std.Json(omit_empty: true) provider: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "camelCase")
+struct S3 {
+    /// HTTPS address of a compatible service. Supabase uses `project_id` instead.
+    endpoint: str = ""
+    project_id: str = ""
+    @std.Json(rename: "region") zone: str = "us-east-1"
+    bucket: str = ""
+    access_key_id: str = ""
+    secret_access_key: str = ""
+    public_url_base: str = ""
+    force_path_style: bool = true
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "camelCase")
+struct GoogleCredentials { client_id: str = "", client_secret: str = "" }
+
+@derive(std.Json, Eq) @std.Json(rename_all: "camelCase")
+struct Config {
+    auto_copy: bool = false
+    @std.Json(omit_empty: true) fallback: Option<str> = .None
+    @std.Json(rename: "s3Generic", omit_empty: true) generic: Option<S3> = .None
+    @std.Json(rename: "s3Supabase", omit_empty: true) supabase: Option<S3> = .None
+    @std.Json(omit_empty: true) google_credentials: Option<GoogleCredentials> = .None
+    /// The Google authorization, encrypted by [[Vault]].
+    @std.Json(omit_empty: true) drive_account: Option<str> = .None
+    upload_history: Vec<Saved> = []
+}
+
+fn Config.has(c: Config, p: Provider) -> bool {
+    match p {
+        .Drive => c.drive_account is .Some(_)
+        .Generic => c.generic is .Some(_)
+        .Supabase => c.supabase is .Some(_)
+        .Zero => true
+    }
+}
+
+/// The chosen alternative, when it is still configured.
+fn Config.fallback_provider(c: Config) -> Option<Provider> {
+    if provider_of(c.fallback) is .Some(p) && c.has(p) { return .Some(p) }
+    .None
+}
+
+/// What survives a restart. Only a cloud copy still works; a P2P link died with the old process.
+fn restore(s: Saved) -> Saved {
+    let name = if s.name == "" { base_name(s.path) } else { s.name.clone() }
+    let plain = Saved { path: s.path.clone(), name, state: if s.state == "idle" { "idle" } else { "stopped" } }
+    if s.state != "success" { return plain }
+    let .Some(url) = s.url else { return plain }
+    if !url.starts_with("https://") && !url.starts_with("http://") { return plain }
+    Saved { state: "success", url: .Some(url.clone()), provider: s.provider.clone(), ..plain }
+}
+
+struct Loaded { config: Config, notice: str = "" }
+
+struct ConfigError { message: str }
+
+fn config_path(home: str) -> str { "$home\\.bloodrop\\config.json" }
+
+/// Reads the configuration. The first run brings over the one from FastDrop, the old name of the
+/// app, and leaves that file alone. A file that cannot be read is an error, never an empty
+/// configuration, because the next save would destroy it.
+fn load_config(home: str) -> Loaded needs { std.sys.Fs } fails { ConfigError } {
+    let own = read_config(config_path(home)) catch {
+        ConfigError { .. } => fail ConfigError { message: "Não foi possível ler ~/.bloodrop/config.json. Confira o arquivo antes de abrir o app novamente." }
+    }
+    if own is .Some(config) { return Loaded { config } }
+    let old = read_config("$home\\.fastdrop\\config.json") catch {
+        ConfigError { .. } => return Loaded { config: Config {}, notice: "Não foi possível importar a configuração do FastDrop." }
+    }
+    let .Some(config) = old else { return Loaded { config: Config {} } }
+    // FastDrop sealed this with a key that only it can open.
+    config.drive_account = .None
+    Loaded { config }
+}
+
+fn read_config(path: str) -> Option<Config> needs { std.sys.Fs } fails { ConfigError } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return .None } else { fail ConfigError { message: "" } }
+    }
+    let config = std.json.decode_bytes<Config>(data) catch { std.json.Bad { .. } => fail ConfigError { message: "" } }
+    config.upload_history = config.upload_history.map({ s => restore(s) })
+    .Some(config)
+}
+
+/// Replaces the file in one step, so a crash never leaves half of it.
+fn save_config(home: str, c: Config) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("$home\\.bloodrop")?
+        std.sys.Fs.write_atomic(config_path(home), std.bytes.of_str(std.json.encode_pretty(c)))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

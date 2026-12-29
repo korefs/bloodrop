@@ -1,0 +1,135 @@
+/// What the cloud providers expect: S3 signatures, form uploads and Google's sign-in.
+namespace bloodrop.core
+
+pub const UNSIGNED: str = "UNSIGNED-PAYLOAD"
+
+@derive(Eq)
+pub struct Bucket {
+    pub endpoint: str
+    pub zone: str
+    pub name: str
+    pub access_key: str
+    pub secret_key: str
+    /// Whether the bucket goes in the path instead of the host.
+    pub in_path: bool
+}
+
+pub struct Signed { pub url: str, pub headers: Vec<str> }
+
+/// Percent-encodes everything but the characters that every service agrees on.
+pub fn escape(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b & 127) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()) & 127)
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()) & 127)
+        }
+    }
+    out
+}
+
+/// Signs an S3 request with AWS Signature Version 4. `stamp` is like `20130524T000000Z`, `key` may
+/// be empty to address the bucket, and `extra` holds more headers with lowercase names.
+pub fn sign(b: Bucket, method: str, key: str, stamp: str, payload: str, extra: [(str, str)]) -> Signed fails { std.Malformed } {
+    let u = std.url.parse(b.endpoint)?
+    let host = if b.in_path { u.host.clone() } else { "${b.name}.${u.host}" }
+    if u.port is .Some(p) { host.push(":$p") }
+    let path = if u.path == "/" { "" } else { u.path.clone() }
+    if b.in_path { path.push("/${escape(b.name)}") }
+    if key != "" || !b.in_path { path.push("/${escape(key)}") }
+
+    let headers: Vec<(str, str)> = [("host", host.clone()), ("x-amz-content-sha256", payload.clone()), ("x-amz-date", stamp.clone())]
+    for (name, value) in extra { headers.push((name.clone(), value.clone())) }
+    headers.sort_by({ a, c => a.0.cmp(c.0) })
+    let listed = ""
+    let names = ""
+    for (name, value) in headers {
+        listed.push("$name:$value\n")
+        if names != "" { names.push(";") }
+        names.push(name)
+    }
+    let request = "$method\n$path\n\n$listed\n$names\n$payload"
+    let day = stamp[0..8]
+    let scope = "$day/${b.zone}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${hex(std.crypto.sha256(std.bytes.of_str(request)))}"
+    let step = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${b.secret_key}"), std.bytes.of_str(day))
+    for part in [b.zone.clone(), "s3", "aws4_request", to_sign] { step = std.crypto.hmac_sha256(step, std.bytes.of_str(part)) }
+    let out: Vec<str> = []
+    // The HTTP client writes the host itself.
+    for (name, value) in headers { if name != "host" { out.push("$name: $value") } }
+    out.push("authorization: AWS4-HMAC-SHA256 Credential=${b.access_key}/$scope, SignedHeaders=$names, Signature=${hex(step)}")
+    Signed { url: "${u.scheme}://$host$path", headers: move out }
+}
+
+fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+/// The text around a file in a `multipart/form-data` body with one field named `file`.
+pub fn form_edges(boundary: str, name: str) -> (str, str) {
+    let safe = name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
+    ("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$safe\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+        "\r\n--$boundary--\r\n")
+}
+
+/// Pairs as `application/x-www-form-urlencoded`.
+pub fn form(pairs: [(str, str)]) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        if out != "" { out.push("&") }
+        out.push("${escape(name)}=${escape(value)}")
+    }
+    out
+}
+
+/// The challenge that ties Google's answer to the program that asked (PKCE, S256).
+pub fn challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad) }
+
+/// Where the user authorizes the app. It may only touch files that it creates.
+pub fn sign_in_url(page: str, client: str, redirect: str, state: str, verifier: str) -> str {
+    let query = form([
+        ("client_id", client.clone()), ("redirect_uri", redirect.clone()), ("response_type", "code")
+        ("scope", "https://www.googleapis.com/auth/drive.file"), ("access_type", "offline"), ("prompt", "consent")
+        ("state", state.clone()), ("code_challenge", challenge(verifier)), ("code_challenge_method", "S256")
+    ])
+    "$page?$query"
+}
+
+@derive(Eq)
+pub enum SignIn {
+    Code { code: str }
+    Denied
+    /// Not the answer to this sign-in, such as a request for an icon.
+    Unrelated
+}
+
+/// Reads the request that the browser makes when Google sends it back.
+pub fn read_sign_in(request: str, state: str) -> SignIn {
+    let line = split_at(request, "\r\n").0
+    if !line.starts_with("GET /?") { return .Unrelated }
+    let query = split_at(line["GET /?".len()..].clone(), " ").0
+    if param(query, "state") != .Some(state.clone()) { return .Unrelated }
+    match param(query, "code") {
+        .Some(code) => if code == "" { .Denied } else { .Code { code } }
+        .None => .Denied
+    }
+}
+
+/// Whether release `tag`, such as `v2.1.0`, is newer than `current`.
+pub fn is_newer(tag: str, current: str) -> bool {
+    let a = version_parts(tag)
+    let b = version_parts(current)
+    for i in 0..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+fn version_parts(tag: str) -> Vec<u64> {
+    let out: Vec<u64> = [0u64, 0u64, 0u64]
+    let at: u64 = 0
+    for b in std.bytes.of_str(tag) {
+        if b == '-' || b == '+' { break }
+        if b == '.' { at += 1; if at == 3 { break } }
+        if b >= '0' && b <= '9' && out[at] < 1000000 { out[at] = out[at] * 10 + (b - '0').to_u64() }
+    }
+    out
+}

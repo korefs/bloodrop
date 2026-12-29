@@ -1,0 +1,195 @@
+/// The BitTorrent peer protocol: framing and the messages Bloodrop uses.
+namespace bloodrop.core
+
+const PROTOCOL: str = "BitTorrent protocol"
+const HANDSHAKE: u64 = 68
+/// Room for the largest block, and for the bitfield of a file of several terabytes.
+const MAX_FRAME: u64 = 4194304
+
+const CHOKE: u8 = 0
+const UNCHOKE: u8 = 1
+const INTERESTED: u8 = 2
+const NOT_INTERESTED: u8 = 3
+const HAVE: u8 = 4
+const BITFIELD: u8 = 5
+const REQUEST: u8 = 6
+const PIECE_MSG: u8 = 7
+const CANCEL: u8 = 8
+const EXTENDED: u8 = 20
+
+/// The extension number we ask peers to use when sending us metadata.
+const OUR_METADATA: u8 = 1
+
+@derive(Copy, Eq)
+pub struct Block { pub index: u64, pub begin: u64, pub length: u64 }
+
+@derive(Eq)
+enum Message {
+    KeepAlive
+    Handshake { hash: Vec<u8> }
+    Choke
+    Unchoke
+    Interested
+    NotInterested
+    Have { index: u64 }
+    Bitfield { bits: Vec<u8> }
+    Request { block: Block }
+    Piece { index: u64, begin: u64, data: Vec<u8> }
+    Cancel { block: Block }
+    Extended { id: u8, payload: Vec<u8> }
+    Other
+}
+
+/// Splits a byte stream into messages, whatever sizes the data channel delivers.
+struct Decoder {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    shaken: bool = false
+}
+
+fn Decoder.feed(mut d: Decoder, bytes: [u8]) {
+    if d.at > 0 {
+        d.buf.consume(d.at)
+        d.at = 0
+    }
+    d.buf.push_bytes(bytes)
+}
+
+fn read_u32(src: [u8], at: u64) -> u64 {
+    (src[at].to_u64() << 24) | (src[at + 1].to_u64() << 16) | (src[at + 2].to_u64() << 8) | src[at + 3].to_u64()
+}
+
+/// The next complete message, or `None` until more bytes arrive.
+fn Decoder.next(mut d: Decoder) -> Option<Message> fails { std.Malformed } {
+    let left = d.buf.len() - d.at
+    if !d.shaken {
+        if left < HANDSHAKE { return .None }
+        let raw = d.buf.view_range(d.at, d.at + HANDSHAKE)
+        if raw[0] != 19 || !std.slice.eq(raw[1..20], PROTOCOL) { fail std.Malformed { at: 0 } }
+        let hash = raw[28..48].to_vec()
+        d.shaken = true
+        d.at += HANDSHAKE
+        return .Some(.Handshake { hash })
+    }
+    if left < 4 { return .None }
+    let size = read_u32(d.buf.view_of(), d.at)
+    if size > MAX_FRAME { fail std.Malformed { at: d.at } }
+    if left < 4 + size { return .None }
+    let from = d.at + 4
+    d.at = from + size
+    if size == 0 { return .Some(.KeepAlive) }
+    .Some(decode_body(d.buf.view_range(from, from + size))?)
+}
+
+fn decode_body(b: [u8]) -> Message fails { std.Malformed } {
+    let id = b[0]
+    let n = b.len()
+    if (id == HAVE && n != 5) || ((id == REQUEST || id == CANCEL) && n != 13) || (id == PIECE_MSG && n < 9) || (id == EXTENDED && n < 2) {
+        fail std.Malformed { at: 0 }
+    }
+    if id == CHOKE { return .Choke }
+    if id == UNCHOKE { return .Unchoke }
+    if id == INTERESTED { return .Interested }
+    if id == NOT_INTERESTED { return .NotInterested }
+    if id == HAVE { return .Have { index: read_u32(b, 1) } }
+    if id == BITFIELD { return .Bitfield { bits: b[1..].to_vec() } }
+    if id == REQUEST || id == CANCEL {
+        let block = Block { index: read_u32(b, 1), begin: read_u32(b, 5), length: read_u32(b, 9) }
+        return if id == REQUEST { .Request { block } } else { .Cancel { block } }
+    }
+    if id == PIECE_MSG { return .Piece { index: read_u32(b, 1), begin: read_u32(b, 5), data: b[9..].to_vec() } }
+    if id == EXTENDED { return .Extended { id: b[1], payload: b[2..].to_vec() } }
+    .Other
+}
+
+fn put_handshake(mut out: std.bytes.Bytes, hash: [u8], peer_id: [u8]) {
+    out.push_byte(19)
+    out.push_str(PROTOCOL)
+    // Bit 20 of the reserved field announces the extension protocol, which carries metadata.
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x10\x00\x00")
+    out.push_bytes(hash)
+    out.push_bytes(peer_id)
+}
+
+fn put_simple(mut out: std.bytes.Bytes, id: u8) {
+    out.push_u32_be(1)
+    out.push_byte(id)
+}
+
+fn put_block(mut out: std.bytes.Bytes, id: u8, b: Block) {
+    out.push_u32_be(13)
+    out.push_byte(id)
+    out.push_u32_be(b.index.to_u32())
+    out.push_u32_be(b.begin.to_u32())
+    out.push_u32_be(b.length.to_u32())
+}
+
+fn put_piece(mut out: std.bytes.Bytes, index: u64, begin: u64, data: [u8]) {
+    out.push_u32_be((9 + data.len()).to_u32())
+    out.push_byte(PIECE_MSG)
+    out.push_u32_be(index.to_u32())
+    out.push_u32_be(begin.to_u32())
+    out.push_bytes(data)
+}
+
+/// A bitfield that claims every piece.
+fn put_full_bitfield(mut out: std.bytes.Bytes, count: u64) {
+    let whole = count / 8
+    let rest = (count % 8).to_u8()
+    out.push_u32_be((1 + whole + (if rest > 0 { 1 } else { 0 })).to_u32())
+    out.push_byte(BITFIELD)
+    for _ in 0..whole { out.push_byte(255) }
+    if rest > 0 {
+        let gap: u8 = 8 - rest
+        let all: u32 = 255
+        out.push_byte(((all << gap.to_u32()) & 255).to_u8())
+    }
+}
+
+fn put_extended(mut out: std.bytes.Bytes, id: u8, payload: [u8], tail: [u8]) {
+    out.push_u32_be((2 + payload.len() + tail.len()).to_u32())
+    out.push_byte(EXTENDED)
+    out.push_byte(id)
+    out.push_bytes(payload)
+    out.push_bytes(tail)
+}
+
+/// Announces that we speak `ut_metadata`; `size` is zero when we don't have the metadata.
+fn put_ext_handshake(mut out: std.bytes.Bytes, size: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:md11:ut_metadata")
+    ben_uint(mut b, OUR_METADATA.to_u64())
+    b.push_byte('e')
+    if size > 0 {
+        ben_text(mut b, "metadata_size")
+        ben_uint(mut b, size)
+    }
+    b.push_byte('e')
+    put_extended(mut out, 0, b.view_of(), [])
+}
+
+/// `kind` is 0 to request a metadata piece, 1 to send it and 2 to refuse.
+fn put_metadata(mut out: std.bytes.Bytes, ext: u8, kind: u64, piece: u64, total: u64, data: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('d')
+    ben_text(mut b, "msg_type")
+    ben_uint(mut b, kind)
+    ben_text(mut b, "piece")
+    ben_uint(mut b, piece)
+    if kind == 1 {
+        ben_text(mut b, "total_size")
+        ben_uint(mut b, total)
+    }
+    b.push_byte('e')
+    put_extended(mut out, ext, b.view_of(), data)
+}
+
+/// The peer's extension number for metadata, and the metadata size it announced.
+fn read_ext_handshake(payload: [u8]) -> (u8, u64) fails { std.Malformed } {
+    let ext: u64 = match ben_find(payload, "m")? {
+        .Some(m) => ben_find_uint(payload[m.from..m.to], "ut_metadata")? ?? 0
+        .None => 0
+    }
+    if ext > 255 { fail std.Malformed { at: 0 } }
+    (ext.to_u8(), ben_find_uint(payload, "metadata_size")? ?? 0)
+}

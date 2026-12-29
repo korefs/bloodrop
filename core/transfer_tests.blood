@@ -1,0 +1,214 @@
+/// A whole transfer in memory: sender and receiver only exchange bytes, as they do over WebRTC.
+namespace bloodrop.core
+
+const SEEDER: str = "-BD0100-seedseedseed"
+const LEECHER: str = "-BD0100-leechleechle"
+
+fn sample_file(len: u64) -> Vec<u8> { Vec.from_fn(len) { i => ((i * 31 + i / 251) % 256).to_u8() } }
+
+fn sample_info(file: [u8], piece: u64) -> Info {
+    let pieces: Vec<u8> = []
+    let at: u64 = 0
+    while at < file.len() {
+        let to = std.num.min(at + piece, file.len())
+        pieces.push_bytes(std.crypto.sha1(file[at..to]))
+        at = to
+    }
+    Info { name: "férias.mov", length: file.len(), piece_length: piece, pieces: move pieces }
+}
+
+fn filled(n: u64, x: u8) -> Vec<u8> { Vec.filled(n, x) }
+
+fn hash_of(meta: [u8]) -> Vec<u8> { std.crypto.sha1(meta).to_vec() }
+
+/// Moves bytes both ways until nothing changes, splitting what the receiver gets in `chunk` bytes.
+fn pump(mut l: Leech, mut s: SeedPeer, id: u64, file: [u8], info: Info, meta: [u8], chunk: u64, mut got: Vec<u8>) -> bool {
+    loop {
+        let moved = false
+        let up = l.take_out(id)
+        if up.len() > 0 {
+            moved = true
+            s.feed(up.view_of(), info, meta) catch { std.Malformed { .. } => return false }
+        }
+        while s.next_block() is .Some(b) {
+            let from = b.index * info.piece_length + b.begin
+            s.send_block(b, file[from..from + b.length])
+        }
+        let down = s.take_out()
+        let at: u64 = 0
+        while at < down.len() {
+            moved = true
+            let to = std.num.min(at + chunk, down.len())
+            if !l.feed(id, down.view_range(at, to), 0) { return false }
+            at = to
+        }
+        while l.take_ready() is .Some(r) {
+            moved = true
+            got.copy_from_slice(r.index * info.piece_length, r.data, 0, r.data.len())
+        }
+        if !moved { return true }
+    }
+}
+
+test "a file crosses intact whatever the packet size" {
+    let file = sample_file(3 * 65536 + 4321)
+    let info = sample_info(file, 65536)
+    let meta = info.encode("n1")
+    let hash = hash_of(meta)
+    for chunk in [7u64, 1200, 16384, 1000000] {
+        let l = Leech.new(hash, LEECHER)
+        let s = SeedPeer.new(hash, SEEDER)
+        l.open(1, 0)
+        let got: Vec<u8> = Vec.filled(file.len(), 0)
+        assert pump(mut l, mut s, 1, file, info, meta, chunk, mut got)
+        assert l.is_done()
+        assert l.received() == file.len()
+        assert got == file
+        assert l.info_view() == .Some(info.clone())
+    }
+}
+
+test "metadata larger than one block and a file of many pieces" {
+    let file = sample_file(16384 * 900 + 5)
+    let info = sample_info(file, 16384)
+    let meta = info.encode("n2")
+    assert meta.len() > BLOCK
+    let hash = hash_of(meta)
+    let l = Leech.new(hash, LEECHER)
+    let s = SeedPeer.new(hash, SEEDER)
+    l.open(1, 0)
+    let got: Vec<u8> = Vec.filled(file.len(), 0)
+    assert pump(mut l, mut s, 1, file, info, meta, 65536, mut got)
+    assert l.is_done()
+    assert got == file
+}
+
+test "another peer finishes what a lost one started" {
+    let file = sample_file(300000)
+    let info = sample_info(file, 65536)
+    let meta = info.encode("n3")
+    let hash = hash_of(meta)
+    let l = Leech.new(hash, LEECHER)
+    let first = SeedPeer.new(hash, SEEDER)
+    l.open(1, 0)
+    // The first peer answers the handshake and metadata, then disappears owing blocks.
+    for _ in 0..3 {
+        first.feed(l.take_out(1).view_of(), info, meta)?
+        assert l.feed(1, first.take_out().view_of(), 0)
+    }
+    assert l.info_view() is .Some(_)
+    assert !l.is_done()
+    assert l.stalled(PEER_TIMEOUT_MS) is .None
+    assert l.stalled(PEER_TIMEOUT_MS + 1) == .Some(1)
+    l.close(1)
+    let second = SeedPeer.new(hash, SEEDER)
+    l.open(2, 0)
+    let got: Vec<u8> = Vec.filled(file.len(), 0)
+    assert pump(mut l, mut second, 2, file, info, meta, 16384, mut got)
+    assert l.is_done()
+    assert got == file
+}
+
+test "corrupt data is never accepted" {
+    let file = sample_file(100000)
+    let info = sample_info(file, 65536)
+    let meta = info.encode("n4")
+    let hash = hash_of(meta)
+    let l = Leech.new(hash, LEECHER)
+    let s = SeedPeer.new(hash, SEEDER)
+    l.open(1, 0)
+    for _ in 0..40 {
+        s.feed(l.take_out(1).view_of(), info, meta)?
+        while s.next_block() is .Some(b) { s.send_block(b, filled(b.length, 0)) }
+        let _ = l.feed(1, s.take_out().view_of(), 0)
+        assert l.take_ready() is .None
+        if l.is_corrupt() { break }
+    }
+    assert l.is_corrupt()
+    assert !l.is_done()
+}
+
+test "metadata that does not match the link closes the connection" {
+    let file = sample_file(70000)
+    let info = sample_info(file, 65536)
+    let real = info.encode("real")
+    let forged = info.encode("fake")
+    let l = Leech.new(hash_of(real), LEECHER)
+    let s = SeedPeer.new(hash_of(real), SEEDER)
+    l.open(1, 0)
+    let got: Vec<u8> = Vec.filled(file.len(), 0)
+    assert !pump(mut l, mut s, 1, file, info, forged, 16384, mut got)
+    assert l.info_view() is .None
+}
+
+test "the sender refuses other files and requests outside the file" {
+    let file = sample_file(70000)
+    let info = sample_info(file, 65536)
+    let meta = info.encode("n5")
+    let hash = hash_of(meta)
+    let wrong = std.bytes.Bytes.new()
+    put_handshake(mut wrong, filled(20, 9), LEECHER)
+    let s = SeedPeer.new(hash, SEEDER)
+    assert (try s.feed(wrong.view_of(), info, meta)) is .Err(_)
+
+    for b in [Block { index: 0, begin: 65536, length: 1 }, Block { index: 1, begin: 0, length: 65536 }, Block { index: 9, begin: 0, length: 1 }, Block { index: 0, begin: 0, length: 0 }] {
+        let out = std.bytes.Bytes.new()
+        put_handshake(mut out, hash, LEECHER)
+        put_block(mut out, REQUEST, b)
+        let s = SeedPeer.new(hash, SEEDER)
+        assert (try s.feed(out.view_of(), info, meta)) is .Err(_)
+        assert s.next_block() is .None
+    }
+}
+
+test "a cancelled block is not sent" {
+    let file = sample_file(70000)
+    let info = sample_info(file, 65536)
+    let meta = info.encode("n6")
+    let hash = hash_of(meta)
+    let a = Block { index: 0, begin: 0, length: BLOCK }
+    let b = Block { index: 0, begin: BLOCK, length: BLOCK }
+    let out = std.bytes.Bytes.new()
+    put_handshake(mut out, hash, LEECHER)
+    put_block(mut out, REQUEST, a)
+    put_block(mut out, REQUEST, b)
+    put_block(mut out, CANCEL, a)
+    let s = SeedPeer.new(hash, SEEDER)
+    s.feed(out.view_of(), info, meta)?
+    assert s.next_block() == .Some(b)
+    assert s.next_block() is .None
+}
+
+test "hostile frames and metadata fail instead of trapping" {
+    for raw in ["", "d", "i5e", "d4:name", "d6:lengthi-1ee", "d6:lengthi5e", "d6:length99999999999999999999:ae", "llllllllllllllllllllllllllllllllllll"] {
+        assert (try Info.decode(raw)) is .Err(_)
+    }
+    let d = Decoder { shaken: true }
+    d.feed(b"\xff\xff\xff\xff")
+    assert (try d.next()) is .Err(_)
+    let d = Decoder { shaken: true }
+    d.feed(b"\x00\x00\x00\x02\x04\x00")
+    assert (try d.next()) is .Err(_)
+}
+
+test "tracker messages carry binary identifiers" {
+    let hash: Vec<u8> = Vec.from_fn(20) { i => (i * 13).to_u8() }
+    let offer = Offer { id: Vec.from_fn(20) { i => (250 - i).to_u8() }, sdp: "v=0\r\n" }
+    let sent = announce(hash, LEECHER, "started", Totals { left: 9 }, [offer.clone()])
+    assert sent.contains("\"numwant\":1")
+    assert sent.contains("\"event\":\"started\"")
+    assert !announce(hash, LEECHER, "", Totals {}, []).contains("event")
+
+    let reply = answer(hash, SEEDER, "peer", binary_text(offer.id), "v=0 answer")
+    match parse_tracker(reply, hash) {
+        .Answer { peer, offer_id, sdp } => {
+            assert peer == SEEDER
+            assert offer_id == offer.id
+            assert sdp == "v=0 answer"
+        }
+        _ => assert false
+    }
+    assert parse_tracker(reply, filled(20, 1)) == .Ignored
+    assert parse_tracker("{\"info_hash\":", hash) == .Ignored
+    assert parse_tracker("{\"failure reason\":\"no\"}", hash) == .Refused { reason: "no" }
+}

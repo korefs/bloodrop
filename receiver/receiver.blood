@@ -1,0 +1,344 @@
+/// Receives one file: finds the sender through the trackers, downloads over WebRTC, verifies
+/// every piece and hands the file to the browser. The page itself only draws what this says.
+namespace bloodrop.receiver
+
+/// What the browser does for us. Answers come back later through `receiver_event`.
+shareable extern service Page {
+    fn text(slot: u32, value: [u8]) = "page_text"
+    fn look(phase: u32, percent: u32) = "page_look"
+    fn dial(tracker: u32, url: [u8]) = "page_dial"
+    fn say(tracker: u32, message: [u8]) = "page_say"
+    fn hang_up_trackers() = "page_hang_up_trackers"
+    fn offer(peer: u32) = "page_offer"
+    fn accept(peer: u32, sdp: [u8]) = "page_accept"
+    fn send(peer: u32, data: [u8]) = "page_send"
+    fn hang_up(peer: u32) = "page_hang_up"
+    fn store(at: f64, data: [u8]) = "page_store"
+    fn deliver(name: [u8]) = "page_deliver"
+    fn discard() = "page_discard"
+}
+
+const TITLE: u32 = 0
+const NAME: u32 = 1
+const MESSAGE: u32 = 2
+const BUTTON: u32 = 3
+
+/// Offers sent to each tracker at a time. Each one can connect a single sender.
+const OFFERS: u64 = 3
+const RETRY_MS: u64 = 10000
+const OFFER_LIFE_MS: u64 = 30000
+const GIVE_UP_MS: u64 = 60000
+/// Verified pieces the browser may be writing at once.
+const WRITES: u64 = 8
+
+const WAITING: str = "A conexão é direta. O remetente precisa manter o Bloodrop aberto até o fim da transferência."
+const LOST: str = "Não foi possível receber o arquivo. Verifique se o remetente ainda está online e tente novamente."
+const CORRUPT: str = "Os dados recebidos não conferem com o link. Peça um link novo ao remetente."
+const NO_ROOM: str = "O navegador não conseguiu guardar o arquivo. Libere espaço e tente novamente."
+
+/// The numbers are part of the contract with `host.js` and `style.css`.
+@derive(Copy, Eq)
+enum Phase { NoLink, Idle, Connecting, Receiving, Done, Failed }
+
+fn Phase.code(p: Phase) -> u32 {
+    match p { .NoLink => 0, .Idle => 1, .Connecting => 2, .Receiving => 3, .Done => 4, .Failed => 5 }
+}
+
+/// One connection attempt, from the offer until it closes.
+struct Caller {
+    peer: u32
+    tracker: u64
+    id: Vec<u8>
+    sdp: str = ""
+    announced: bool = false
+    open: bool = false
+    born_ms: u64
+}
+
+struct Receiver {
+    share: Option<bloodrop.core.Share>
+    me: Vec<u8>
+    phase: Phase
+    leech: bloodrop.core.Leech
+    callers: Vec<Caller> = []
+    next_peer: u32 = 1
+    up: Vec<bool> = [false, false]
+    retry_ms: u64 = 0
+    now_ms: u64 = 0
+    writing: u64 = 0
+    closing: bool = false
+    moved_ms: u64 = 0
+    seen: u64 = 0
+    mark: u64 = 0
+    mark_ms: u64 = 0
+    speed: u64 = 0
+}
+
+fn Receiver.new(url: str, noise: [u8]) -> Receiver {
+    let me: Vec<u8> = []
+    me.push_str("-BD0200-")
+    for b in noise[0..12] { me.push('a' + b % 26) }
+    let share = bloodrop.core.parse_share(url)
+    let hash: Vec<u8> = match share { .Some(s) => s.hash.clone(), .None => [] }
+    let phase: Phase = if share is .None { .NoLink } else { .Idle }
+    Receiver { share, leech: bloodrop.core.Leech.new(hash, me), me, phase }
+}
+
+fn Receiver.show(r: Receiver, message: str) needs { Page } {
+    let title = match r.phase {
+        .NoLink => "Você precisa de um link"
+        .Idle => "Receber arquivo"
+        .Connecting | .Receiving => "Recebendo arquivo"
+        .Done => "Arquivo recebido"
+        .Failed => "Conexão interrompida"
+    }
+    let button = match r.phase {
+        .NoLink => ""
+        .Idle => "Receber via P2P"
+        .Connecting | .Receiving => "Cancelar"
+        .Done => "Salvar arquivo"
+        .Failed => "Tentar novamente"
+    }
+    Page.text(TITLE, title)
+    Page.text(NAME, r.name())
+    Page.text(MESSAGE, message)
+    Page.text(BUTTON, button)
+    Page.look(r.phase.code(), r.percent().to_u32())
+}
+
+fn Receiver.name(r: Receiver) -> str {
+    if r.leech.info_view() is .Some(i) { return i.name.clone() }
+    match r.share { .Some(s) => s.name.clone(), .None => "" }
+}
+
+fn Receiver.length(r: Receiver) -> u64 {
+    match r.leech.info_view() { .Some(i) => i.length, .None => 0 }
+}
+
+fn Receiver.percent(r: Receiver) -> u64 {
+    let total = r.length()
+    // Splitting the division keeps files of many terabytes from overflowing.
+    if total == 0 { 0 } else { std.num.min(100, r.leech.received() / (total / 100 + 1) + (if r.leech.is_done() { 1 } else { 0 })) }
+}
+
+fn Receiver.busy(r: Receiver) -> bool { r.phase == .Connecting || r.phase == .Receiving }
+
+fn Receiver.begin(mut r: Receiver) needs { Page } {
+    let .Some(s) = r.share.clone() else { return }
+    r.leech = bloodrop.core.Leech.new(s.hash, r.me)
+    r.phase = .Connecting
+    r.up = [false, false]
+    r.writing = 0
+    r.closing = false
+    r.seen = 0
+    r.mark = 0
+    r.speed = 0
+    r.moved_ms = r.now_ms
+    r.mark_ms = r.now_ms
+    r.retry_ms = r.now_ms
+    for t in 0..bloodrop.core.TRACKERS.len() { Page.dial(t.to_u32(), bloodrop.core.TRACKERS[t]) }
+    r.show("Procurando o remetente…")
+}
+
+/// Closes everything that is open. `event` tells the trackers why.
+fn Receiver.leave(mut r: Receiver, event: str) needs { Page } {
+    let hash = r.leech_hash()
+    for t in 0..r.up.len() {
+        if r.up[t] { Page.say(t.to_u32(), bloodrop.core.announce(hash, r.me, event, r.totals(), [])) }
+    }
+    for c in r.callers { Page.hang_up(c.peer) }
+    r.callers.clear()
+    r.up = [false, false]
+    Page.hang_up_trackers()
+}
+
+fn Receiver.leech_hash(r: Receiver) -> Vec<u8> { match r.share { .Some(s) => s.hash.clone(), .None => [] } }
+
+fn Receiver.totals(r: Receiver) -> bloodrop.core.Totals {
+    let got = r.leech.received()
+    let total = r.length()
+    // Until the metadata arrives any value above zero says that we are not a source.
+    bloodrop.core.Totals { downloaded: got, left: if total == 0 { 1 } else { total - std.num.min(got, total) } }
+}
+
+fn Receiver.fail_with(mut r: Receiver, message: str) needs { Page } {
+    r.leave("stopped")
+    Page.discard()
+    r.phase = .Failed
+    r.show(message)
+}
+
+fn Receiver.press(mut r: Receiver) needs { Page } {
+    if r.phase == .Idle || r.phase == .Failed { r.begin(); return }
+    if r.busy() {
+        r.leave("stopped")
+        Page.discard()
+        r.phase = .Idle
+        r.show(WAITING)
+    }
+}
+
+/// Starts a round of offers for a tracker; the announce goes out when all are ready.
+fn Receiver.invite(mut r: Receiver, tracker: u64) needs { Page } {
+    for _ in 0..OFFERS {
+        let peer = r.next_peer
+        r.next_peer += 1
+        // The identifier only has to be unique among our own offers.
+        let id = r.me.clone()
+        for i in 0u64..8 { id[12 + i] = 'a' + ((peer.to_u64() >> (i * 4)) % 16).to_u8() }
+        r.callers.push(Caller { peer, tracker, id, born_ms: r.now_ms })
+        Page.offer(peer)
+    }
+}
+
+fn Receiver.find(r: Receiver, peer: u32) -> Option<u64> { r.callers.find_index({ c => c.peer == peer }) }
+
+fn Receiver.offered(mut r: Receiver, peer: u32, sdp: str) needs { Page } {
+    let .Some(at) = r.find(peer) else { return }
+    let tracker = r.callers[at].tracker
+    if sdp.is_empty() { r.drop_caller(at) } else { r.callers[at].sdp = sdp.clone() }
+    let offers: Vec<bloodrop.core.Offer> = []
+    for c in r.callers {
+        if c.tracker != tracker || c.announced { continue }
+        if c.sdp.is_empty() { return }
+        offers.push(bloodrop.core.Offer { id: c.id.clone(), sdp: c.sdp.clone() })
+    }
+    if offers.len() == 0 { return }
+    for i in 0..r.callers.len() { if r.callers[i].tracker == tracker { r.callers[i].announced = true } }
+    if r.up[tracker] { Page.say(tracker.to_u32(), bloodrop.core.announce(r.leech_hash(), r.me, "started", r.totals(), offers)) }
+}
+
+fn Receiver.heard(mut r: Receiver, message: [u8]) needs { Page } {
+    let .Answer { offer_id, sdp, .. } = bloodrop.core.parse_tracker(message, r.leech_hash()) else { return }
+    let .Some(at) = r.callers.find_index({ c => c.id == offer_id }) else { return }
+    // One sender is enough, and a second route to the same one would only split the traffic.
+    if r.leech.peer_count() > 0 { r.drop_caller(at) } else { Page.accept(r.callers[at].peer, sdp) }
+}
+
+fn Receiver.drop_caller(mut r: Receiver, at: u64) needs { Page } {
+    let peer = r.callers[at].peer
+    Page.hang_up(peer)
+    let _ = try r.callers.swap_remove(at)
+    r.leech.close(peer.to_u64())
+}
+
+fn Receiver.opened(mut r: Receiver, peer: u32) needs { Page } {
+    let .Some(at) = r.find(peer) else { return }
+    r.callers[at].open = true
+    r.leech.open(peer.to_u64(), r.now_ms)
+    r.flush()
+}
+
+fn Receiver.closed(mut r: Receiver, peer: u32) needs { Page } {
+    let .Some(at) = r.find(peer) else { return }
+    r.drop_caller(at)
+    if r.leech.peer_count() == 0 { r.retry_ms = r.now_ms }
+    r.flush()
+}
+
+fn Receiver.arrived(mut r: Receiver, peer: u32, data: [u8]) needs { Page } {
+    let .Some(at) = r.find(peer) else { return }
+    if !r.leech.feed(peer.to_u64(), data, r.now_ms) { r.drop_caller(at) }
+    if r.leech.is_corrupt() { r.fail_with(CORRUPT); return }
+    if r.phase == .Connecting && r.length() > 0 {
+        r.phase = .Receiving
+        r.mark_ms = r.now_ms
+        r.show("0% de ${bloodrop.core.size_text(r.length())}")
+    }
+    r.settle()
+}
+
+/// Stores verified pieces, asks for more and finishes when everything is on disk.
+fn Receiver.settle(mut r: Receiver) needs { Page } {
+    while r.writing < WRITES && r.leech.take_ready() is .Some(piece) {
+        let size = match r.leech.info_view() { .Some(i) => i.piece_length, .None => 0 }
+        r.writing += 1
+        Page.store((piece.index * size).to_f64(), piece.data)
+    }
+    if r.leech.is_done() && r.writing == 0 {
+        r.leave("completed")
+        r.closing = true
+        r.writing = 1
+        Page.deliver(r.name())
+        return
+    }
+    r.flush()
+}
+
+fn Receiver.flush(mut r: Receiver) needs { Page } {
+    for c in r.callers {
+        if !c.open { continue }
+        let out = r.leech.take_out(c.peer.to_u64())
+        if out.len() > 0 { Page.send(c.peer, out.view_of()) }
+    }
+}
+
+/// A piece reached the disk or, after `deliver`, the whole file is ready to save.
+fn Receiver.stored(mut r: Receiver, ok: bool) needs { Page } {
+    if r.phase != .Receiving { return }
+    if !ok { r.fail_with(NO_ROOM); return }
+    if r.closing {
+        r.phase = .Done
+        r.show("${bloodrop.core.size_text(r.length())} recebidos. Salve o arquivo antes de fechar esta página.")
+        return
+    }
+    r.writing -= std.num.min(1, r.writing)
+    r.settle()
+}
+
+fn Receiver.tick(mut r: Receiver) needs { Page } {
+    if !r.busy() { return }
+    let now = r.now_ms
+    if r.closing { return }
+    let got = r.leech.received()
+    if got > r.seen || r.writing > 0 { r.moved_ms = now }
+    r.seen = got
+    if now > r.moved_ms + GIVE_UP_MS { r.fail_with(LOST); return }
+    if r.leech.stalled(now) is .Some(peer) { r.closed(peer.to_u32()) }
+    let i: u64 = 0
+    while i < r.callers.len() {
+        if !r.callers[i].open && now > r.callers[i].born_ms + OFFER_LIFE_MS { r.drop_caller(i) } else { i += 1 }
+    }
+    if r.leech.peer_count() == 0 && now >= r.retry_ms {
+        r.retry_ms = now + RETRY_MS
+        for t in 0..r.up.len() { if r.up[t] { r.invite(t) } }
+    }
+    if r.phase == .Receiving && now >= r.mark_ms + 400 {
+        let rate = (got - std.num.min(r.mark, got)) * 1000 / (now - r.mark_ms)
+        r.speed = if r.speed == 0 { rate } else { (r.speed * 3 + rate) / 4 }
+        r.mark = got
+        r.mark_ms = now
+        r.show("${r.percent()}% de ${bloodrop.core.size_text(r.length())} · ${bloodrop.core.size_text(r.speed)}/s")
+    }
+}
+
+/// Creates the receiver for the page's address. `noise` is 12 random bytes.
+@export("receiver_start")
+pub fn receiver_start(url: [u8], noise: [u8]) -> u64 {
+    let r = Receiver.new(std.text.from_utf8_lossy(url), noise)
+    provide { Page } { r.show(if r.share is .None { "Peça ao remetente o link completo gerado pelo Bloodrop e abra-o neste navegador." } else { WAITING }) }
+    std.hot.box_new(move r)
+}
+
+/// Everything that happens in the browser arrives here. `who` is a peer or a tracker.
+@export("receiver_event")
+pub fn receiver_event(handle: u64, kind: u32, who: u32, now_ms: f64, data: [u8]) {
+    let .Some(r) = std.hot.try_box_take<Receiver>(handle) else { return }
+    r.now_ms = now_ms.to_u64()
+    provide { Page } {
+        match kind {
+            0 => r.press()
+            1 => r.tick()
+            2 => if r.busy() { r.up[who.to_u64()] = true; r.invite(who.to_u64()) }
+            3 => r.up[who.to_u64()] = false
+            4 => if r.busy() { r.heard(data) }
+            5 => r.offered(who, std.text.from_utf8_lossy(data))
+            6 => r.opened(who)
+            7 => if r.busy() { r.arrived(who, data) }
+            8 => if r.busy() { r.closed(who) }
+            9 => r.stored(who == 1)
+            _ => {}
+        }
+    }
+    let _ = std.hot.try_box_put<Receiver>(handle, move r)
+}

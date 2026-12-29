@@ -1,0 +1,71 @@
+/// Torrent metadata for a single file. Its SHA-1 is the identifier in the link.
+namespace bloodrop.core
+
+pub const PIECE: u64 = 262144
+pub const BLOCK: u64 = 16384
+/// Largest block a peer may ask for, the same limit WebTorrent applies.
+pub const MAX_BLOCK: u64 = 131072
+const MAX_PIECE: u64 = 16777216
+const HASH: u64 = 20
+
+@derive(Eq)
+pub struct Info {
+    pub name: str
+    pub length: u64
+    pub piece_length: u64
+    /// Concatenated SHA-1 digests, 20 bytes for each piece.
+    pub pieces: Vec<u8>
+}
+
+pub fn pieces_for(length: u64, piece_length: u64) -> u64 {
+    length / piece_length + (if length % piece_length > 0 { 1 } else { 0 })
+}
+
+pub fn Info.count(i: Info) -> u64 { pieces_for(i.length, i.piece_length) }
+
+/// Bytes in piece `ix`; only the last one can be short.
+pub fn Info.size_of(i: Info, ix: u64) -> u64 {
+    let from = ix * i.piece_length
+    if from >= i.length { 0 } else { std.num.min(i.piece_length, i.length - from) }
+}
+
+/// The exact bytes peers hash. `nonce` gives every share its own identity, so stopping one and
+/// sharing the same file again invalidates the old link.
+pub fn Info.encode(i: Info, nonce: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(i.pieces.len() + i.name.len() + 128)
+    out.push_byte('d')
+    ben_text(mut out, "length")
+    ben_uint(mut out, i.length)
+    ben_text(mut out, "name")
+    ben_text(mut out, i.name)
+    ben_text(mut out, "nonce")
+    ben_text(mut out, nonce)
+    ben_text(mut out, "piece length")
+    ben_uint(mut out, i.piece_length)
+    ben_text(mut out, "pieces")
+    ben_bytes(mut out, i.pieces)
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads metadata a peer sent. The caller has already matched its SHA-1 against the link.
+pub fn Info.decode(raw: [u8]) -> Info fails { std.Malformed } {
+    if !(ben_find(raw, "files")? is .None) { fail std.Malformed { at: 0 } }
+    let length = ben_find_uint(raw, "length")? ?? 0
+    let piece_length = ben_find_uint(raw, "piece length")? ?? 0
+    if length == 0 || piece_length < BLOCK || piece_length > MAX_PIECE { fail std.Malformed { at: 0 } }
+    let .Some(p) = ben_find_bytes(raw, "pieces")? else { fail std.Malformed { at: 0 } }
+    if p.to - p.from != pieces_for(length, piece_length) * HASH { fail std.Malformed { at: p.from } }
+    let name = match ben_find_bytes(raw, "name")? {
+        .Some(n) => std.text.from_utf8_lossy(raw[n.from..n.to])
+        .None => ""
+    }
+    Info { name: safe_name(name), length, piece_length, pieces: raw[p.from..p.to].to_vec() }
+}
+
+pub fn Info.verify(i: Info, ix: u64, data: [u8]) -> bool {
+    if ix >= i.count() || data.len() != i.size_of(ix) { return false }
+    let at = ix * HASH
+    let digest = std.crypto.sha1(data)
+    std.slice.eq(digest, i.pieces.view_of()[at..at + HASH])
+}

@@ -1,0 +1,51 @@
+namespace bloodrop.core
+
+const LINK_BASE: str = "https://fdrop.kore.rest/receiver"
+
+fn sample_hash() -> Vec<u8> { Vec.filled(20, 0xa1) }
+
+fn legacy(magnet: str) -> str {
+    let s = "$LINK_BASE?magnet="
+    std.url.encode_component(mut s, magnet)
+    s
+}
+
+test "link keeps the magnet out of HTTP and preserves special characters" {
+    let link = share_link(sample_hash(), "a & ç+#.png")
+    assert link.starts_with("$LINK_BASE#magnet=")
+    let .Some(s) = parse_share(link) else { assert false; return }
+    assert s.name == "a & ç+#.png"
+    assert s.hash == sample_hash()
+    for t in TRACKERS { assert magnet_for(s.hash, s.name).contains(t.replace("://", "%3A%2F%2F")) }
+}
+
+test "legacy query drops external sources, trackers and peers" {
+    let hex = std.text.to_hex(sample_hash())
+    let m = "magnet:?xt=urn:btih:$hex&dn=test&tr=wss://bad.invalid&ws=https://bad.invalid&x.pe=bad.invalid"
+    let .Some(s) = parse_share(legacy(m)) else { assert false; return }
+    assert s.name == "test"
+    assert !magnet_for(s.hash, s.name).contains("bad.invalid")
+}
+
+test "malformed or ambiguous magnets are refused before connecting" {
+    let hex = std.text.to_hex(sample_hash())
+    for m in ["", "bad", "magnet:?xt=urn:btih:dead", "magnet:?xt=urn:btih:$hex&xt=urn:btih:$hex"] {
+        assert parse_share(legacy(m)) is .None
+    }
+    assert parse_share(LINK_BASE) is .None
+}
+
+test "names cannot escape the download folder" {
+    assert safe_name("../../etc/passwd") == ".._.._etc_passwd"
+    assert safe_name("a\u{0}b\n.txt") == "ab.txt"
+    assert safe_name("..") == "Arquivo compartilhado"
+    assert safe_name("") == "Arquivo compartilhado"
+}
+
+test "sizes read as Brazilian Portuguese" {
+    assert size_text(0) == "0 B"
+    assert size_text(1023) == "1.023 B"
+    assert size_text(1536) == "1,5 KB"
+    assert size_text(5227701) == "5 MB"
+    assert size_text(3 * 1024 * 1024 * 1024 + 700 * 1024 * 1024) == "3,7 GB"
+}

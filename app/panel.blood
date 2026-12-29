@@ -1,0 +1,476 @@
+/// Draws the panel. It only reads the model and names the messages that each control sends.
+namespace bloodrop.app
+
+const PANEL_TITLE: str = "Bloodrop"
+const PANEL_W: f32 = 408.0
+const PANEL_H: f32 = 542.0
+
+const BASE: u32 = 0x101416
+const CARD: u32 = 0x1a2023
+const EDGE: u32 = 0x30383b
+const INK: u32 = 0xf1f5f4
+const SOFT: u32 = 0xb6c1c1
+const BLOOD: u32 = 0xff6b72
+const ON_BLOOD: u32 = 0x2b0508
+const LIVE: u32 = 0x7ddba3
+const WARN: u32 = 0xffc078
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+fn pt(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+fn sides(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+fn ink(mut v: ui.View<Msg>, size: f32, face: u8, c: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(c)) })
+}
+
+fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, c: u32) {
+    let st = ink(mut v, size, face, c)
+    v.text(key, text, st)
+}
+
+/// One line that keeps the beginning and the end of a long name, where its extension is.
+fn say_name(mut v: ui.View<Msg>, key: str, name: str, room: f32, size: f32, face: u8, c: u32) {
+    say(mut v, key, fit_name(mut v, name, room, ui.Font.sized(size, face)), size, face, c)
+    v.describe_label(name)
+}
+
+fn fit_name(mut v: ui.View<Msg>, name: str, room: f32, font: ui.Font) -> str {
+    if v.measure_text(name, font) <= room { return name.clone() }
+    let chars: Vec<std.text.Char> = []
+    for c in std.text.chars(name) { chars.push(c) }
+    let keep = chars.len() - 1
+    while keep > 6 {
+        let tail = std.num.min(keep / 3, 12)
+        let short = ""
+        for i in 0..keep - tail { std.text.push_char(mut short, chars[i]) }
+        short.push("…")
+        for i in chars.len() - tail..chars.len() { std.text.push_char(mut short, chars[i]) }
+        if v.measure_text(short, font) <= room { return short }
+        keep -= 1
+    }
+    "…"
+}
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, c: u32) {
+    v.system_symbol(key, name, size + 4.0, size, 1, .Color { color: rgb(c) })
+    v.decorative()
+}
+
+@derive(Copy, Eq)
+enum Look { Main, Plain, Quiet }
+
+/// A button with an optional icon. Its label is also what a screen reader says.
+fn button(mut v: ui.View<Msg>, key: str, icon: str, label: str, look: Look, w: ui.Sizing, enabled: bool, move msg: Msg) {
+    let (bg, hover, fg) = match look {
+        .Main => (rgb(BLOOD), rgb(0xff8389), ON_BLOOD)
+        .Plain => (rgb(0x293134), rgb(0x343d41), INK)
+        .Quiet => (ui.Color.clear(), rgb(0x232a2d), SOFT)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: if enabled { .Some(hover) } else { .None }, radius: 8.0, pad: ui.Insets.xy(11.0, 0.0)
+        opacity: if enabled { 1.0 } else { 0.45 }
+    })
+    v.row(key, ui.Box { style: st, w, h: pt(32.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        if enabled { v.on_click(move msg); v.describe_label(label) } else { v.describe(ui.DISABLED, "") }
+        if icon != "" { symbol(mut v, "icon", icon, 13.0, fg) }
+        say(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, fg)
+    }
+}
+
+fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, enabled: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x293134)), radius: 8.0, opacity: if enabled { 1.0 } else { 0.4 } })
+    v.row(key, ui.Box { style: st, w: pt(32.0), h: pt(32.0), align: .Center, justify: .Center }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        v.describe_label(label)
+        symbol(mut v, "icon", icon, 14.0, SOFT)
+    }
+}
+
+/// The app's mark: a drop with an arrow pointing down.
+fn mark(mut v: ui.View<Msg>, key: str, size: f32) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_mark(mut c, size / 64.0) }
+    v.decorative()
+}
+
+fn paint_mark(mut c: ui.canvas.Ctx, k: f32) {
+    let red = rgb(0xe5383b)
+    let edge = ui.canvas.StrokeStyle { width: 2.0 * k, ink: red }
+    // The stroke smooths the outline; smoothing the triangles too would leave seams inside.
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    // Each side of the outline: two curves from the tip to the bottom, sampled for the filling.
+    for side in [-1.0f32, 1.0f32] {
+        let curves = [
+            [mark_at(0.0, 3.0, side, k), mark_at(8.0, 17.0, side, k), mark_at(20.0, 27.0, side, k), mark_at(20.0, 41.0, side, k)]
+            [mark_at(20.0, 41.0, side, k), mark_at(20.0, 52.0, side, k), mark_at(11.0, 61.0, side, k), mark_at(0.0, 61.0, side, k)]
+        ]
+        let middle = mark_at(0.0, 40.0, side, k)
+        for q in curves {
+            c.cubic_bezier(q[0], q[1], q[2], q[3], edge)
+            let last = q[0]
+            for i in 1..13 {
+                let next = on_curve(q, i.to_f32() / 12.0)
+                c.tri_solid(middle, last, next, red, sharp)
+                last = next
+            }
+        }
+    }
+    let white = ui.canvas.StrokeStyle { width: 5.0 * k, ink: rgb(0xffffff) }
+    let tip = mark_at(0.0, 48.0, 1.0, k)
+    for from in [mark_at(0.0, 30.0, 1.0, k), mark_at(-8.0, 40.0, 1.0, k), mark_at(8.0, 40.0, 1.0, k)] { c.line(from, tip, white) }
+}
+
+/// A point of the mark, measured from its vertical axis in units of 1/64 of its size.
+fn mark_at(x: f32, y: f32, side: f32, k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new((32.0 + side * x) * k, y * k) }
+
+fn on_curve(q: [ui.canvas.Pt], t: f32) -> ui.canvas.Pt {
+    let u = 1.0 - t
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    ui.canvas.Pt.new(q[0].x * a + q[1].x * b + q[2].x * c + q[3].x * d, q[0].y * a + q[1].y * b + q[2].y * c + q[3].y * d)
+}
+
+fn draw(m: Model, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BASE)) })
+    v.stack("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            match m.page {
+                .Files => draw_files(m, mut v)
+                .Settings => draw_settings(m, mut v)
+                .Edit { provider } => draw_edit(m, provider, mut v)
+            }
+        }
+        if m.notice != "" { draw_notice(m.notice, mut v) }
+        if m.dialog != .Nothing { draw_dialog(m, mut v) }
+    }
+}
+
+fn draw_files(m: Model, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { h: pt(58.0), gap: 9.0, align: .Center, pad: sides(18.0, 0.0, 10.0, 0.0) }) { mut v =>
+        mark(mut v, "mark", 27.0)
+        say(mut v, "name", "Bloodrop", 18.0, ui.FACE_SEMIBOLD, INK)
+        v.spacer("space", .Fill, pt(1.0))
+        icon_button(mut v, "settings", "gearshape", "Configurações", true, .OpenSettings)
+        icon_button(mut v, "hide", "xmark", "Ocultar janela", true, .Hide)
+    }
+    let mode = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.col("body", ui.Box { h: .Fill, gap: 12.0, pad: sides(16.0, 0.0, 16.0, 0.0) }) { mut v =>
+        v.row("mode", ui.Box { style: mode, h: pt(40.0), gap: 8.0, align: .Center }) { mut v =>
+            symbol(mut v, "icon", "antenna.radiowaves.left.and.right", 14.0, BLOOD)
+            say(mut v, "title", "Conexão direta", 13.0, ui.FACE_SEMIBOLD, INK)
+            v.spacer("space", .Fill, pt(1.0))
+            say(mut v, "kind", "P2P", 12.0, ui.FACE_SEMIBOLD, BLOOD)
+        }
+        if m.items.len() == 0 { draw_empty(mut v) } else {
+            button(mut v, "add", "plus", "Adicionar arquivos", .Plain, .Fill, true, .PickFiles)
+            v.row("title", ui.Box { gap: 7.0, align: .Center, pad: sides(2.0, 4.0, 0.0, 0.0) }) { mut v =>
+                say(mut v, "text", "Transferências", 14.0, ui.FACE_SEMIBOLD, INK)
+                say(mut v, "count", "${m.items.len()}", 13.0, ui.FACE_REGULAR, SOFT)
+            }
+            v.scroll("list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                for i in m.items { draw_item(m, i, mut v) }
+            }
+        }
+    }
+    v.row("footer", ui.Box { h: pt(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        let active = m.sharing()
+        let dot = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(if active > 0 { LIVE } else { 0x5c686b })) })
+        v.rect("dot", ui.Box { style: dot, w: pt(7.0), h: pt(7.0) })
+        v.decorative()
+        say(mut v, "text", if active > 0 { "$active em P2P · Mantenha o Bloodrop aberto." } else { "Qualquer pessoa com o link pode baixar." }, 12.0, ui.FACE_REGULAR, SOFT)
+    }
+}
+
+fn draw_empty(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x14191b)), hover_bg: .Some(rgb(0x191f22)), border_w: 1.0, border: .Some(rgb(EDGE)), hover_border: .Some(rgb(BLOOD)), radius: 14.0 })
+    v.col("drop", ui.Box { style: st, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.PickFiles)
+        v.describe_label("Selecionar arquivos")
+        let round = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(0x2a1c20)) })
+        v.row("art", ui.Box { style: round, w: pt(104.0), h: pt(104.0), align: .Center, justify: .Center }) { mut v => mark(mut v, "mark", 56.0) }
+        v.spacer("gap", pt(1.0), pt(12.0))
+        say(mut v, "title", "Arraste arquivos aqui", 18.0, ui.FACE_SEMIBOLD, INK)
+        say(mut v, "text", "ou escolha no computador", 13.0, ui.FACE_REGULAR, SOFT)
+        v.spacer("gap2", pt(1.0), pt(12.0))
+        button(mut v, "pick", "folder", "Selecionar arquivos", .Main, .Hug, true, .PickFiles)
+    }
+}
+
+fn draw_item(m: Model, i: Item, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 12.0, pad: sides(12.0, 10.0, 8.0, 10.0) })
+    v.col_ix(i.id, ui.Box { style: card, gap: 8.0 }) { mut v =>
+        let uploading = i.upload != 0
+        v.row("file", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            symbol(mut v, "icon", "doc", 18.0, SOFT)
+            v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+                say_name(mut v, "name", i.name, 270.0, 13.5, ui.FACE_SEMIBOLD, INK)
+                let live = i.phase == .Active || uploading
+                say(mut v, "status", i.status(m.now), 12.0, ui.FACE_REGULAR, if live { LIVE } else { SOFT })
+                v.describe_live_polite()
+            }
+            icon_button(mut v, "remove", "trash", "Remover da lista", !uploading, .AskRemove { id: i.id })
+        }
+        if uploading || i.phase == .Preparing { draw_bar(i.percent, mut v) }
+        if i.error != "" { paragraph(mut v, "error", i.error, WARN) }
+        if uploading { return }
+        v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let live = i.run != 0
+            if i.url != "" {
+                let copied = m.copied == i.url && m.now < m.copied_until
+                button(mut v, "copy", if copied { "checkmark" } else { "link" }, if copied { "Copiado" } else { "Copiar link" }, .Main, .Hug, true, .Copy { id: i.id })
+            } else if !live {
+                button(mut v, "share", "paperplane", if i.phase == .Failed { "Tentar P2P" } else { "Compartilhar" }, .Main, .Hug, true, .Share { id: i.id })
+            }
+            if live { button(mut v, "stop", "stop.fill", "Parar", .Plain, .Hug, true, .Stop { id: i.id }) }
+            if i.phase == .Success { button(mut v, "again", "paperplane", "Usar P2P", .Quiet, .Hug, true, .Share { id: i.id }) }
+            else if i.phase != .Preparing { button(mut v, "cloud", "square.and.arrow.up", "Nuvem", .Quiet, .Hug, true, .AskUpload { id: i.id }) }
+        }
+    }
+}
+
+fn draw_bar(percent: u64, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(EDGE)) })
+    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(BLOOD)) })
+    let w: f32 = 340.0
+    v.row("bar", ui.Box { style: track, w: pt(w), h: pt(4.0) }) { mut v =>
+        v.describe_range(percent.to_f32(), 0.0, 100.0)
+        v.rect("fill", ui.Box { style: fill, w: pt(std.num.max(w * percent.to_f32() / 100.0, 4.0)), h: pt(4.0) })
+    }
+}
+
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, c: u32) {
+    let st = v.style(ui.Style { font: ui.Font { line_height: 17.0, ..ui.Font.sized(12.0, ui.FACE_REGULAR) }, color: .Some(rgb(c)) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn draw_notice(text: str, mut v: ui.View<Msg>) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: sides(16.0, 0.0, 16.0, 52.0) })
+    v.col("notice", ui.Box { style: layer, h: .Fill, justify: .End }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(0x3a2a1c)), hover_bg: .Some(rgb(0x463322)), radius: 10.0, pad: ui.Insets.all(11.0) })
+        v.row("box", ui.Box { style: st, gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(.CloseNotice)
+            paragraph(mut v, "text", text, WARN)
+            symbol(mut v, "icon", "xmark", 11.0, WARN)
+        }
+    }
+}
+
+/// The box in the middle of a dimmed panel; a click outside closes it.
+fn draw_dialog(m: Model, mut v: ui.View<Msg>) {
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.62)) })
+    v.stack("dialog", ui.Box { style: dim, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("outside", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            let st = v.style(ui.Style { overlay: true, bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 14.0, pad: ui.Insets.all(18.0) })
+            v.col("box", ui.Box { style: st, gap: 12.0 }) { mut v =>
+                v.describe_dialog()
+                // An open dialog hides the shortcut of the page under it.
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                match m.dialog {
+                    .Nothing => {}
+                    .Quit => {
+                        say(mut v, "title", "Sair do Bloodrop?", 17.0, ui.FACE_SEMIBOLD, INK)
+                        paragraph(mut v, "text", "Sair e interromper todos os envios locais?", SOFT)
+                        dialog_buttons("Sair", true, mut v)
+                    }
+                    .Remove { id } => {
+                        say(mut v, "title", "Remover da lista?", 17.0, ui.FACE_SEMIBOLD, INK)
+                        dialog_name(m, id, mut v)
+                        paragraph(mut v, "text", "Isso encerra o envio local, sem apagar o arquivo original ou cópias na nuvem.", SOFT)
+                        dialog_buttons("Remover", true, mut v)
+                    }
+                    .Upload { id } => {
+                        say(mut v, "title", "Enviar uma cópia à nuvem?", 17.0, ui.FACE_SEMIBOLD, INK)
+                        dialog_name(m, id, mut v)
+                        choose_provider(m, "Escolher provedor", m.picked, mut v)
+                        paragraph(mut v, "text", "Qualquer pessoa com o novo link poderá baixar o arquivo. Envie esse link ao destinatário.", SOFT)
+                        if m.find(id) is .Some(i) && m.items[i].run != 0 {
+                            paragraph(mut v, "stop", "Após o upload, o envio P2P local vai parar, mesmo se houver downloads em andamento.", SOFT)
+                        }
+                        dialog_buttons("Enviar cópia", m.picked is .Some(_), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dialog_name(m: Model, id: u64, mut v: ui.View<Msg>) {
+    if m.find(id) is .Some(i) { say_name(mut v, "file", m.items[i].name, 320.0, 13.0, ui.FACE_SEMIBOLD, INK) }
+}
+
+fn dialog_buttons(yes: str, enabled: bool, mut v: ui.View<Msg>) {
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        button(mut v, "no", "", "Cancelar", .Plain, .Hug, true, .Dismiss)
+        button(mut v, "yes", "", yes, .Main, .Hug, enabled, .Confirm)
+    }
+}
+
+/// A closed list of providers that opens in place. Those without settings cannot be chosen.
+fn choose_provider(m: Model, none: str, chosen: Option<Provider>, mut v: ui.View<Msg>) {
+    let label = if chosen is .Some(p) { p.label() } else { none.clone() }
+    let box = v.style(ui.Style { bg: .Some(rgb(BASE)), hover_bg: .Some(rgb(0x161c1f)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets.xy(11.0, 0.0) })
+    v.col("provider", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("choice", ui.Box { style: box, h: pt(34.0), align: .Center }) { mut v =>
+            v.on_click(.ToggleMenu)
+            v.describe(if m.menu_open { ui.EXPANDED } else { 0u8 }, label)
+            v.describe_label("Provedor")
+            say(mut v, "label", label, 13.0, ui.FACE_MEDIUM, INK)
+            v.spacer("space", .Fill, pt(1.0))
+            symbol(mut v, "arrow", if m.menu_open { "chevron.up" } else { "chevron.down" }, 10.0, SOFT)
+        }
+        if m.menu_open {
+            let list = v.style(ui.Style { bg: .Some(rgb(BASE)), border_w: 1.0, border: .Some(rgb(EDGE)), radius: 8.0, pad: ui.Insets.all(4.0) })
+            v.col("options", ui.Box { style: list }) { mut v =>
+                for at in 0..PROVIDERS.len() + 1 {
+                    let usable = at == 0 || m.config.has(PROVIDERS[at - 1])
+                    let name = if at == 0 { none.clone() } else { PROVIDERS[at - 1].label() }
+                    let row = v.style(ui.Style { hover_bg: if usable { .Some(rgb(0x293134)) } else { .None }, bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), opacity: if usable { 1.0 } else { 0.5 } })
+                    v.row_ix(at, ui.Box { style: row, h: pt(29.0), align: .Center }) { mut v =>
+                        if usable { v.on_click(.PickProvider { at }) }
+                        say(mut v, "label", name, 13.0, ui.FACE_REGULAR, INK)
+                        v.spacer("space", .Fill, pt(1.0))
+                        if !usable { say(mut v, "why", "Não configurado", 11.5, ui.FACE_REGULAR, SOFT) }
+                    }
+                }
+            }
+        }
+        if chosen == .Some(.Zero) {
+            paragraph(mut v, "warning", "Provedor gratuito. Evite compartilhar arquivos extremamente privados. A retenção e o acesso dependem do provedor.", WARN)
+        }
+    }
+}
+
+fn draw_title(title: str, enabled: bool, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { h: pt(58.0), gap: 6.0, align: .Center, pad: sides(10.0, 0.0, 16.0, 0.0) }) { mut v =>
+        icon_button(mut v, "back", "arrow.left", "Voltar", enabled, .Back)
+        say(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, INK)
+        v.describe_heading()
+    }
+}
+
+fn section(mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { pad: sides(2.0, 8.0, 0.0, 0.0) }) { mut v => say(mut v, "text", text, 13.0, ui.FACE_SEMIBOLD, SOFT) }
+}
+
+fn draw_settings(m: Model, mut v: ui.View<Msg>) {
+    draw_title("Configurações", true, mut v)
+    v.scroll("settings-${m.visit}", ui.Box { h: .Fill, gap: 8.0, pad: sides(16.0, 0.0, 16.0, 18.0) }) { mut v =>
+        section(mut v, "connections", "Conexões")
+        let plain = v.style(ui.Style { bg: .Some(rgb(CARD)), radius: 10.0, pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("p2p", ui.Box { style: plain, h: pt(40.0), gap: 8.0, align: .Center }) { mut v =>
+            symbol(mut v, "icon", "antenna.radiowaves.left.and.right", 14.0, BLOOD)
+            say(mut v, "label", "WebTorrent · P2P", 13.0, ui.FACE_MEDIUM, INK)
+            v.spacer("space", .Fill, pt(1.0))
+            say(mut v, "value", "Principal", 12.0, ui.FACE_REGULAR, SOFT)
+        }
+        for p in PROVIDERS {
+            let link = v.style(ui.Style { bg: .Some(rgb(CARD)), hover_bg: if p == .Zero { .None } else { .Some(rgb(0x222a2d)) }, radius: 10.0, pad: ui.Insets.xy(12.0, 0.0) })
+            v.row(p.key(), ui.Box { style: link, h: pt(40.0), gap: 8.0, align: .Center }) { mut v =>
+                if p != .Zero { v.on_click(.Edit { provider: p }) }
+                say(mut v, "label", p.label(), 13.0, ui.FACE_MEDIUM, INK)
+                v.spacer("space", .Fill, pt(1.0))
+                say(mut v, "value", if p == .Zero { "Sem conta" } else if m.config.has(p) { "Configurado" } else { "Configurar" }, 12.0, ui.FACE_REGULAR, SOFT)
+                if p != .Zero { symbol(mut v, "arrow", "chevron.right", 10.0, SOFT) }
+            }
+        }
+        section(mut v, "alternative", "Alternativa")
+        choose_provider(m, "Nenhuma", m.config.fallback_provider(), mut v)
+        paragraph(mut v, "about", "Se a conexão direta falhar, o Bloodrop pedirá sua confirmação antes de enviar uma cópia à nuvem.", SOFT)
+        section(mut v, "general", "Geral")
+        draw_switch(mut v, "copy", "Copiar link automaticamente", m.config.auto_copy, .FlipAutoCopy)
+        draw_switch(mut v, "start", "Iniciar com o Windows", m.auto_start, .FlipAutoStart)
+        v.row("version", ui.Box { style: plain, h: pt(46.0), gap: 8.0, align: .Center }) { mut v =>
+            v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                say(mut v, "label", "Versão $VERSION", 13.0, ui.FACE_MEDIUM, INK)
+                if m.update != "" { say(mut v, "news", m.update, 11.5, ui.FACE_REGULAR, SOFT) }
+            }
+            if m.update_ready { button(mut v, "get", "", "Baixar", .Main, .Hug, true, .OpenReleases) }
+            else { button(mut v, "check", "", "Verificar", .Plain, .Hug, true, .CheckUpdate) }
+        }
+        button(mut v, "quit", "power", "Sair do Bloodrop", .Quiet, .Hug, true, .AskQuit)
+    }
+}
+
+fn draw_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(rgb(CARD)), hover_bg: .Some(rgb(0x222a2d)), radius: 10.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { style: st, h: pt(40.0), align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        v.describe_label(label)
+        say(mut v, "label", label, 13.0, ui.FACE_MEDIUM, INK)
+        v.spacer("space", .Fill, pt(1.0))
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(if on { BLOOD } else { 0x4a5457 })), pad: ui.Insets.all(2.0) })
+        v.row("track", ui.Box { style: track, w: pt(34.0), h: pt(20.0), justify: if on { .End } else { .Start } }) { mut v =>
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(if on { ON_BLOOD } else { INK })) })
+            v.rect("knob", ui.Box { style: knob, w: pt(16.0), h: pt(16.0) })
+        }
+    }
+}
+
+fn draw_edit(m: Model, p: Provider, mut v: ui.View<Msg>) {
+    draw_title(p.label(), !m.waiting, mut v)
+    v.scroll("form-${m.visit}", ui.Box { h: .Fill, gap: 10.0, pad: sides(16.0, 0.0, 16.0, 18.0) }) { mut v =>
+        if p == .Drive { draw_drive(m, mut v) } else { draw_s3(m, p, mut v) }
+    }
+    if m.feedback != "" {
+        let st = v.style(ui.Style { bg: .Some(rgb(CARD)), pad: ui.Insets.xy(18.0, 12.0) })
+        v.row("feedback", ui.Box { style: st }) { mut v =>
+            v.describe_live_polite()
+            paragraph(mut v, "text", m.feedback, INK)
+        }
+    }
+}
+
+fn draw_drive(m: Model, mut v: ui.View<Msg>) {
+    if m.config.has(.Drive) {
+        paragraph(mut v, "about", "Google Drive conectado. Desconectar remove a autorização salva neste dispositivo.", SOFT)
+        button(mut v, "off", "", "Desconectar", .Plain, .Hug, true, .DisconnectDrive)
+        return
+    }
+    paragraph(mut v, "about", "Ative a API do Google Drive no Google Cloud e crie um cliente OAuth para computador. O navegador abrirá para autorizar o Bloodrop.", SOFT)
+    if m.known_credentials() is .Some(_) { paragraph(mut v, "known", "Deixe os dois campos vazios para usar as credenciais já configuradas.", SOFT) }
+    for at in 0..GOOGLE_LABELS.len() { draw_field(m, at, GOOGLE_LABELS[at], at == 1, mut v) }
+    button(mut v, "connect", "", if m.waiting { "Aguardando autorização…" } else { "Conectar Google Drive" }, .Main, .Fill, !m.waiting, .ConnectDrive)
+}
+
+fn draw_s3(m: Model, p: Provider, mut v: ui.View<Msg>) {
+    paragraph(mut v, "about", "Use um bucket com leitura pública. As chaves S3 são salvas na configuração local deste computador.", SOFT)
+    for at in 0..S3_LABELS.len() {
+        draw_field(m, at, if at == 0 && p == .Supabase { "Identificador do projeto" } else { S3_LABELS[at] }, at == 4, mut v)
+    }
+    if p == .Generic { draw_switch(mut v, "path", "Usar caminho do bucket", m.path_style, .FlipPathStyle) }
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        button(mut v, "test", "", "Testar conexão", .Plain, .Fill, !m.waiting, .TestS3)
+        button(mut v, "save", "", "Salvar", .Main, .Fill, !m.waiting, .SaveS3)
+    }
+}
+
+/// A labelled text field. A secret shows dots: its letters are drawn in the color of nothing, in a
+/// font where every character has the width of a dot.
+fn draw_field(m: Model, at: u64, label: str, secret: bool, mut v: ui.View<Msg>) {
+    v.col_ix(at, ui.Box { gap: 4.0 }) { mut v =>
+        say(mut v, "label", label, 12.0, ui.FACE_MEDIUM, SOFT)
+        let font = ui.Font.sized(13.0, if secret { ui.FACE_MONO } else { ui.FACE_REGULAR })
+        let pad = ui.Insets.xy(11.0, 0.0)
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(CARD)), border_w: 1.0, border: .Some(rgb(EDGE)), pressed_border: .Some(rgb(BLOOD)), radius: 8.0, pad, font
+            color: .Some(if secret { ui.Color.clear() } else { rgb(INK) }), caret_ink: .Some(rgb(BLOOD))
+        })
+        v.stack("box", ui.Box { h: pt(34.0) }) { mut v =>
+            v.text_field("input", "", m.fields[at], ui.FieldSpec { style: st, font: .Some(font) }, { move change => Msg.Field { at, change: move change } })
+            v.describe_label(label)
+            if secret && m.fields[at].value != "" {
+                let dots = ""
+                for _ in std.text.chars(m.fields[at].value) { dots.push("•") }
+                let over = v.style(ui.Style { font, color: .Some(rgb(INK)), clip_children: true, pad })
+                v.row("dots", ui.Box { style: over, h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    let ds = v.style(ui.Style { font, color: .Some(rgb(INK)) })
+                    v.text("text", dots, ds)
+                }
+            }
+        }
+    }
+}
