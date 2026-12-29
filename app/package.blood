@@ -16,7 +16,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "rtc*", "WinHttp*", "LocalAlloc", "LocalFree", "RtlMoveMemory", "ExitProcess", "bloodrop_*"
-            "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetWindowRect", "SetWindowPos"
+            "GetUserDefaultUILanguage", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetWindowRect", "SetWindowPos"
             "IsWindowVisible", "SetForegroundWindow", "AllowSetForegroundWindow", "SystemParametersInfoW"
             "MonitorFromRect", "GetMonitorInfoW", "GetCursorPos", "SendMessageW", "RegisterWindowMessageW", "MessageBoxW"
             "CreatePopupMenu", "AppendMenuW", "TrackPopupMenu", "DestroyMenu", "GetModuleHandleW", "GetModuleFileNameW"

@@ -3,6 +3,7 @@
 namespace bloodrop.app
 
 shareable extern service Native {
+    fn ui_language() -> u16 = "GetUserDefaultUILanguage"
     fn find_window(parent: u64, after: u64, @ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowExW"
     fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
     fn this_process() -> u32 = "GetCurrentProcessId"
@@ -239,11 +240,11 @@ fn panel_place(icon: Rect, area: Rect, w: i32, h: i32, has_icon: bool) -> (i32, 
 }
 
 /// The right-click menu. Returns 1 to open the panel, 2 to quit and 0 for neither.
-fn Desk.menu(d: Desk) -> i32 needs { Native } {
+fn Desk.menu(d: Desk, l: Language) -> i32 needs { Native } {
     let menu = Native.new_menu()
     if menu == 0 { return 0 }
-    let _ = Native.add_item(menu, 0, 1, wide("Abrir o Bloodrop"))
-    let _ = Native.add_item(menu, 0, 2, wide("Sair"))
+    let _ = Native.add_item(menu, 0, 1, wide(l.text(.Open)))
+    let _ = Native.add_item(menu, 0, 2, wide(l.text(.Quit)))
     let p = Point {}
     let _ = Native.cursor(mut p)
     // Without focus the menu would stay open after a click elsewhere.

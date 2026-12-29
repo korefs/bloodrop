@@ -1,19 +1,27 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <meta name="robots" content="noindex" />
     <meta name="theme-color" content="#101416" />
-    <title>Receber arquivo · Bloodrop</title>
+    <title>Receive file · Bloodrop</title>
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/host.js"></script>
   </head>
   <body data-phase="1">
     <main>
-      <div class="brand"><img src="/icon.svg" alt="" width="28" height="28" />Bloodrop</div>
+      <header>
+        <div class="brand"><img src="/icon.svg" alt="" width="28" height="28" />Bloodrop</div>
+        <select id="language" aria-label="Language">
+          <option value="en" lang="en">English</option>
+          <option value="pt-BR" lang="pt-BR">Português</option>
+          <option value="es" lang="es">Español</option>
+          <option value="zh-CN" lang="zh-CN">简体中文</option>
+        </select>
+      </header>
       <section>
         <div class="signal" aria-hidden="true">
           <svg data-for="0" viewBox="0 0 24 24"><path d="M9 17H7A5 5 0 0 1 7 7M15 7h2a5 5 0 0 1 4 8M8 12h4M2 2l20 20" /></svg>
@@ -21,15 +29,20 @@
           <svg data-for="2 3" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" /></svg>
           <svg data-for="4" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7" /></svg>
         </div>
-        <h1 id="title">Receber arquivo</h1>
+        <h1 id="title">Receive file</h1>
         <strong id="name" dir="auto"></strong>
-        <progress id="progress" aria-label="Progresso" max="100" value="0"></progress>
-        <p id="message" role="status">Carregando…</p>
+        <progress id="progress" aria-label="Download progress" max="100" value="0"></progress>
+        <p id="message" role="status">Loading…</p>
         <button id="action" type="button" hidden></button>
         <a id="save" hidden></a>
       </section>
-      <footer>Só aceite arquivos de quem você conhece. A conexão P2P pode expor seu IP aos participantes.</footer>
+      <footer id="footer"></footer>
     </main>
-    <noscript>Ative o JavaScript para receber o arquivo.</noscript>
+    <noscript>
+      <p>Enable JavaScript to receive the file.</p>
+      <p lang="pt-BR">Ative o JavaScript para receber o arquivo.</p>
+      <p lang="es">Activa JavaScript para recibir el archivo.</p>
+      <p lang="zh-CN">请启用 JavaScript 以接收文件。</p>
+    </noscript>
   </body>
 </html>

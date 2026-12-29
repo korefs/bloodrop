@@ -26,7 +26,7 @@ fn make_ticket(id: u64, path: str, progress: u64 -> bool) -> Option<Ticket> need
         }
     }
     let info = bloodrop.core.Info { name: base_name(path), length: source.size, piece_length: bloodrop.core.PIECE, pieces: move pieces }
-    let noise = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Unreadable { message: "O Windows não gerou um identificador." } }
+    let noise = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Unreadable { message: .RandomFailed } }
     let meta = info.encode(std.text.to_hex(noise))
     let hash = std.crypto.sha1(meta).to_vec()
     .Some(Ticket { id, source, info, meta, hash })

@@ -5,7 +5,7 @@ namespace bloodrop.receiver
 /// What the browser does for us. Answers come back later through `receiver_event`.
 shareable extern service Page {
     fn text(slot: u32, value: [u8]) = "page_text"
-    fn look(phase: u32, percent: u32) = "page_look"
+    fn look(phase: u32, percent: u32, bytes: f64, speed: f64) = "page_look"
     fn dial(tracker: u32, url: [u8]) = "page_dial"
     fn say(tracker: u32, message: [u8]) = "page_say"
     fn hang_up_trackers() = "page_hang_up_trackers"
@@ -30,11 +30,6 @@ const OFFER_LIFE_MS: u64 = 30000
 const GIVE_UP_MS: u64 = 60000
 /// Verified pieces the browser may be writing at once.
 const WRITES: u64 = 8
-
-const WAITING: str = "A conexão é direta. O remetente precisa manter o Bloodrop aberto até o fim da transferência."
-const LOST: str = "Não foi possível receber o arquivo. Verifique se o remetente ainda está online e tente novamente."
-const CORRUPT: str = "Os dados recebidos não conferem com o link. Peça um link novo ao remetente."
-const NO_ROOM: str = "O navegador não conseguiu guardar o arquivo. Libere espaço e tente novamente."
 
 /// The numbers are part of the contract with `host.js` and `style.css`.
 @derive(Copy, Eq)
@@ -86,24 +81,24 @@ fn Receiver.new(url: str, noise: [u8]) -> Receiver {
 
 fn Receiver.show(r: Receiver, message: str) needs { Page } {
     let title = match r.phase {
-        .NoLink => "Você precisa de um link"
-        .Idle => "Receber arquivo"
-        .Connecting | .Receiving => "Recebendo arquivo"
-        .Done => "Arquivo recebido"
-        .Failed => "Conexão interrompida"
+        .NoLink => "noLink"
+        .Idle => "receive"
+        .Connecting | .Receiving => "receiving"
+        .Done => "received"
+        .Failed => "failed"
     }
     let button = match r.phase {
         .NoLink => ""
-        .Idle => "Receber via P2P"
-        .Connecting | .Receiving => "Cancelar"
-        .Done => "Salvar arquivo"
-        .Failed => "Tentar novamente"
+        .Idle => "start"
+        .Connecting | .Receiving => "cancel"
+        .Done => "save"
+        .Failed => "retry"
     }
     Page.text(TITLE, title)
     Page.text(NAME, r.name())
     Page.text(MESSAGE, message)
     Page.text(BUTTON, button)
-    Page.look(r.phase.code(), r.percent().to_u32())
+    Page.look(r.phase.code(), r.percent().to_u32(), r.length().to_f64(), r.speed.to_f64())
 }
 
 fn Receiver.name(r: Receiver) -> str {
@@ -137,7 +132,7 @@ fn Receiver.begin(mut r: Receiver) needs { Page } {
     r.mark_ms = r.now_ms
     r.retry_ms = r.now_ms
     for t in 0..bloodrop.core.TRACKERS.len() { Page.dial(t.to_u32(), bloodrop.core.TRACKERS[t]) }
-    r.show("Procurando o remetente…")
+    r.show("searching")
 }
 
 /// Closes everything that is open. `event` tells the trackers why.
@@ -174,7 +169,7 @@ fn Receiver.press(mut r: Receiver) needs { Page } {
         r.leave("stopped")
         Page.discard()
         r.phase = .Idle
-        r.show(WAITING)
+        r.show("waiting")
     }
 }
 
@@ -239,11 +234,11 @@ fn Receiver.closed(mut r: Receiver, peer: u32) needs { Page } {
 fn Receiver.arrived(mut r: Receiver, peer: u32, data: [u8]) needs { Page } {
     let .Some(at) = r.find(peer) else { return }
     if !r.leech.feed(peer.to_u64(), data, r.now_ms) { r.drop_caller(at) }
-    if r.leech.is_corrupt() { r.fail_with(CORRUPT); return }
+    if r.leech.is_corrupt() { r.fail_with("corrupt"); return }
     if r.phase == .Connecting && r.length() > 0 {
         r.phase = .Receiving
         r.mark_ms = r.now_ms
-        r.show("0% de ${bloodrop.core.size_text(r.length())}")
+        r.show("downloading")
     }
     r.settle()
 }
@@ -276,10 +271,10 @@ fn Receiver.flush(mut r: Receiver) needs { Page } {
 /// A piece reached the disk or, after `deliver`, the whole file is ready to save.
 fn Receiver.stored(mut r: Receiver, ok: bool) needs { Page } {
     if r.phase != .Receiving { return }
-    if !ok { r.fail_with(NO_ROOM); return }
+    if !ok { r.fail_with("noRoom"); return }
     if r.closing {
         r.phase = .Done
-        r.show("${bloodrop.core.size_text(r.length())} recebidos. Salve o arquivo antes de fechar esta página.")
+        r.show("done")
         return
     }
     r.writing -= std.num.min(1, r.writing)
@@ -293,7 +288,7 @@ fn Receiver.tick(mut r: Receiver) needs { Page } {
     let got = r.leech.received()
     if got > r.seen || r.writing > 0 { r.moved_ms = now }
     r.seen = got
-    if now > r.moved_ms + GIVE_UP_MS { r.fail_with(LOST); return }
+    if now > r.moved_ms + GIVE_UP_MS { r.fail_with("lost"); return }
     if r.leech.stalled(now) is .Some(peer) { r.closed(peer.to_u32()) }
     let i: u64 = 0
     while i < r.callers.len() {
@@ -308,7 +303,7 @@ fn Receiver.tick(mut r: Receiver) needs { Page } {
         r.speed = if r.speed == 0 { rate } else { (r.speed * 3 + rate) / 4 }
         r.mark = got
         r.mark_ms = now
-        r.show("${r.percent()}% de ${bloodrop.core.size_text(r.length())} · ${bloodrop.core.size_text(r.speed)}/s")
+        r.show("downloading")
     }
 }
 
@@ -316,7 +311,7 @@ fn Receiver.tick(mut r: Receiver) needs { Page } {
 @export("receiver_start")
 pub fn receiver_start(url: [u8], noise: [u8]) -> u64 {
     let r = Receiver.new(std.text.from_utf8_lossy(url), noise)
-    provide { Page } { r.show(if r.share is .None { "Peça ao remetente o link completo gerado pelo Bloodrop e abra-o neste navegador." } else { WAITING }) }
+    provide { Page } { r.show(if r.share is .None { "missing" } else { "waiting" }) }
     std.hot.box_new(move r)
 }
 

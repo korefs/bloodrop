@@ -33,7 +33,7 @@ const QUERY_LOCATION: u32 = 33
 const MAX_RESPONSE: u64 = 4194304
 const CHUNK: u64 = 262144
 
-struct HttpError { message: str }
+struct HttpError { message: Label }
 
 /// A NUL-terminated UTF-16 string for the `W` functions of Windows.
 fn wide(s: str) -> Vec<u16> {
@@ -52,10 +52,10 @@ fn from_wide(w: [u16]) -> str {
 struct Target { host: str, port: u16, path: str, secure: bool }
 
 fn target_of(url: str) -> Target fails { HttpError } {
-    let u = std.url.parse(url) catch { std.Malformed { .. } => fail HttpError { message: "Endereço inválido." } }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => fail HttpError { message: .BadUrl } }
     let secure = u.scheme == "https" || u.scheme == "wss"
     let local = u.host == "127.0.0.1" || u.host == "localhost"
-    if u.host.is_empty() || !(secure || local) { fail HttpError { message: "O endereço precisa usar HTTPS." } }
+    if u.host.is_empty() || !(secure || local) { fail HttpError { message: .Https } }
     let path = if u.path.is_empty() { "/" } else { u.path.clone() }
     if u.query is .Some(q) { path.push("?$q") }
     Target { host: u.host.clone(), port: u.port ?? (if secure { 443 } else { 80 }), path, secure }
@@ -71,14 +71,14 @@ fn Exchange.close(x: Exchange) needs { WinHttp } {
 
 fn open_exchange(t: Target, method: str) -> Exchange needs { WinHttp } fails { HttpError } {
     let session = WinHttp.open(wide(AGENT), AUTOMATIC_PROXY, 0, 0, 0)
-    if session == 0 { fail HttpError { message: "O Windows não abriu a conexão." } }
+    if session == 0 { fail HttpError { message: .ConnectionFailed } }
     let _ = WinHttp.timeouts(session, 10000, 10000, 60000, 60000)
     let connection = WinHttp.connect(session, wide(t.host), t.port, 0)
     let request = if connection == 0 { 0 } else {
         WinHttp.request(connection, wide(method), wide(t.path), 0, 0, 0, FLAG_KEEP_ESCAPES | (if t.secure { FLAG_SECURE } else { 0 }))
     }
     let x = Exchange { session, connection, request }
-    if request == 0 { x.close(); fail HttpError { message: "O Windows não abriu a conexão." } }
+    if request == 0 { x.close(); fail HttpError { message: .ConnectionFailed } }
     x
 }
 
@@ -120,7 +120,7 @@ fn exchange(r: Request, progress: u64 -> bool) -> Response needs { WinHttp, std.
     if total > 0 || r.method == "POST" || r.method == "PUT" { lines.push("\r\nContent-Length: $total") }
     let headers = wide(lines.trim())
     let announced: u32 = if total < 0xffff_ffff { total.to_u32() } else { 0 }
-    if WinHttp.send(x.request, headers, 0xffff_ffff, 0, 0, announced, 0) == 0 { fail HttpError { message: "Sem conexão com o servidor." } }
+    if WinHttp.send(x.request, headers, 0xffff_ffff, 0, 0, announced, 0) == 0 { fail HttpError { message: .Offline } }
     let sent: u64 = 0
     match r.body {
         .Empty => {}
@@ -137,7 +137,7 @@ fn exchange(r: Request, progress: u64 -> bool) -> Response needs { WinHttp, std.
             write_part(x.request, tail, mut sent, progress)?
         }
     }
-    if WinHttp.finish(x.request, 0) == 0 { fail HttpError { message: "O servidor não respondeu." } }
+    if WinHttp.finish(x.request, 0) == 0 { fail HttpError { message: .NoResponse } }
     let status: u32 = 0
     let size: u32 = 4
     let _ = WinHttp.query_number(x.request, QUERY_STATUS, 0, mut status, mut size, 0)
@@ -153,11 +153,11 @@ fn write_part(request: u64, data: [u8], mut sent: u64, progress: u64 -> bool) ne
         let to = std.num.min(at + CHUNK, data.len())
         let written: u32 = 0
         if WinHttp.write(request, data[at..to], (to - at).to_u32(), mut written) == 0 || written == 0 {
-            fail HttpError { message: "O envio foi interrompido." }
+            fail HttpError { message: .Interrupted }
         }
         at += written.to_u64()
         sent += written.to_u64()
-        if !progress(sent) { fail HttpError { message: "Envio cancelado." } }
+        if !progress(sent) { fail HttpError { message: .Cancelled } }
     }
 }
 
@@ -166,9 +166,9 @@ fn read_body(request: u64) -> Vec<u8> needs { WinHttp } fails { HttpError } {
     let buf: Vec<u8> = Vec.filled(65536, 0)
     loop {
         let got: u32 = 0
-        if WinHttp.read(request, mut buf, 65536, mut got) == 0 { fail HttpError { message: "A resposta foi interrompida." } }
+        if WinHttp.read(request, mut buf, 65536, mut got) == 0 { fail HttpError { message: .ResponseLost } }
         if got == 0 { return out }
-        if out.len() + got.to_u64() > MAX_RESPONSE { fail HttpError { message: "Resposta grande demais." } }
+        if out.len() + got.to_u64() > MAX_RESPONSE { fail HttpError { message: .TooLarge } }
         out.push_bytes(buf.view_of()[0..got.to_u64()])
     }
 }
@@ -197,7 +197,7 @@ fn ws_connect(url: str) -> Socket needs { WinHttp } fails { HttpError } {
         }
     }
     x.close()
-    fail HttpError { message: "Tracker indisponível." }
+    fail HttpError { message: .Tracker }
 }
 
 fn Socket.send(s: Socket, text: str) -> bool needs { WinHttp } {

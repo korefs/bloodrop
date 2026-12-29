@@ -44,14 +44,14 @@ pub enum Report {
     Hashing { id: u64, percent: u64 }
     Sharing { id: u64, link: str }
     Traffic { id: u64, peers: u64, sent: u64, speed: u64 }
-    Failed { id: u64, message: str }
+    Failed { id: u64, message: Label }
     Uploading { id: u64, percent: u64 }
     Uploaded { id: u64, url: str }
-    UploadFailed { id: u64, message: str }
+    UploadFailed { id: u64, message: Label }
     /// The encrypted Google authorization to keep.
     Connected { sealed: str }
     /// The end of a connection test or of a sign-in that failed; no error means success.
-    Checked { error: Option<str> }
+    Checked { error: Option<Label> }
     /// The newer release, when there is one.
     Update { tag: Option<str> }
     UpdateFailed

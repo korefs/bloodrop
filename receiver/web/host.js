@@ -1,5 +1,7 @@
 // What WebAssembly cannot reach by itself: WebSocket, WebRTC, the page and the browser's disk.
 // Every decision is made in receiver.blood.
+import { preferredLanguage, localize } from './languages.js'
+
 const PRESS = 0, TICK = 1, TRACKER_UP = 2, TRACKER_DOWN = 3, TRACKER_SAID = 4, OFFERED = 5, OPENED = 6, DATA = 7, CLOSED = 8, STORED = 9
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:global.stun.twilio.com:3478'] }]
 const GATHER_MS = 2500
@@ -88,13 +90,41 @@ async function offer(id) {
   } catch { if (alive()) tell(OFFERED, id) }
 }
 
+// Only the filename is literal. The other slots carry translation keys from Blood.
+const view = { title: 'receive', message: 'loading', button: '' }
+const language = el('language')
+const preference = 'bloodrop.language'
+let saved
+try { saved = localStorage.getItem(preference) } catch { /* Storage may be disabled. */ }
+language.value = preferredLanguage([saved || '', ...navigator.languages, navigator.language])
+language.onchange = () => {
+  try { localStorage.setItem(preference, language.value) } catch { /* Keep the choice for this page. */ }
+  render()
+}
+
+function render() {
+  const t = localize(language.value, view)
+  document.documentElement.lang = language.value
+  document.title = t.title + ' · Bloodrop'
+  language.setAttribute('aria-label', t.language)
+  el('progress').setAttribute('aria-label', t.progress)
+  el('footer').textContent = t.footer
+  el('title').textContent = t.title
+  el('message').textContent = t.detail
+  action.textContent = save.textContent = t.button
+}
+render()
+
 // These run inside `receiver_event`, so they must never call back into it synchronously.
 const page = {
   page_text(slot, at, length) {
     const text = string(at, length)
-    if (slot === 3) { action.textContent = text; save.textContent = text } else el(['title', 'name', 'message'][slot]).textContent = text
+    if (slot === 1) el('name').textContent = text
+    else view[['title', 'name', 'message', 'button'][slot]] = text
   },
-  page_look(phase, percent) {
+  page_look(phase, percent, bytes, speed) {
+    Object.assign(view, { percent, bytes, speed })
+    render()
     document.body.dataset.phase = phase
     el('progress').value = percent
     action.hidden = phase === 0 || phase === 4
@@ -132,6 +162,7 @@ try {
   addEventListener('hashchange', () => location.reload())
 } catch (e) {
   console.error(e)
-  el('title').textContent = 'Navegador sem suporte'
-  el('message').textContent = 'Atualize o navegador para receber o arquivo.'
+  Object.assign(view, { title: 'unsupported', message: 'upgrade', button: '' })
+  action.hidden = save.hidden = true
+  render()
 }

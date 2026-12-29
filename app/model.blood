@@ -12,7 +12,7 @@ struct Item {
     phase: Phase = .Idle
     url: str = ""
     provider: Option<Provider> = .None
-    error: str = ""
+    error: Label = .Blank
     /// The P2P share in progress, or 0. Each start gets a new number, so late news is ignored.
     run: u64 = 0
     /// The upload in progress, or 0, and where it goes.
@@ -52,6 +52,7 @@ enum Effect {
 
 enum Msg {
     Tick
+    SetLanguage { language: Language }
     Hide
     Back
     PickFiles
@@ -87,10 +88,11 @@ const NO_PEERS_MS: u64 = 30000
 const COPIED_MS: u64 = 2000
 
 /// The fields of the form for an S3 service; the first one depends on the provider.
-const S3_LABELS: [str; 6] = ["Endpoint HTTPS", "Região", "Bucket", "Chave de acesso", "Chave secreta", "URL pública base (opcional)"]
-const GOOGLE_LABELS: [str; 2] = ["Client ID", "Client secret"]
+const S3_LABELS: [Label; 6] = [.Endpoint, .Region, .Bucket, .Access, .Secret, .BaseUrl]
+const GOOGLE_LABELS: [Label; 2] = [.ClientId, .ClientSecret]
 
 struct Model {
+    language: Language = .En
     config: Config = Config {}
     items: Vec<Item> = []
     page: Page = .Files
@@ -99,15 +101,15 @@ struct Model {
     picked: Option<Provider> = .None
     menu_open: bool = false
     help_open: bool = false
-    notice: str = ""
+    notice: Label = .Blank
     copied: str = ""
     copied_until: u64 = 0
-    feedback: str = ""
+    feedback: Label = .Blank
     /// A test or a sign-in is running, so its form must not change.
     waiting: bool = false
     auto_start: bool = false
-    update: str = ""
-    update_ready: bool = false
+    update: Label = .Blank
+    update_tag: str = ""
     fields: Vec<ui.TextField> = []
     path_style: bool = true
     /// Google credentials given by the environment, if any.
@@ -120,7 +122,8 @@ struct Model {
 }
 
 fn open_model(move loaded: Loaded, preset: GoogleCredentials, auto_start: bool) -> Model {
-    let m = Model { config: loaded.config, notice: loaded.notice, preset: preset.clone(), auto_start }
+    let language = language_for(loaded.config.language, loaded.system_language)
+    let m = Model { language, config: loaded.config, notice: loaded.notice, preset: preset.clone(), auto_start }
     for s in m.config.upload_history.clone() {
         if m.items.any({ i => i.path == s.path }) { continue }
         m.last_id += 1
@@ -167,6 +170,11 @@ fn Model.add(mut m: Model, paths: [str]) {
 fn Model.on(mut m: Model, move msg: Msg) {
     match move msg {
         .Tick => {}
+        .SetLanguage { language } => {
+            m.language = language
+            m.config.language = language.tag()
+            m.act(.Save)
+        }
         .Hide => m.act(.Hide)
         .Back => m.back()
         .PickFiles => m.act(.PickFiles)
@@ -180,7 +188,7 @@ fn Model.on(mut m: Model, move msg: Msg) {
         .QuitNow => m.act(.Quit)
         .Confirm => m.confirm()
         .Dismiss => { m.dialog = .Nothing; m.clear() }
-        .CloseNotice => m.notice = ""
+        .CloseNotice => m.notice = .Blank
         .ToggleMenu => m.menu_open = !m.menu_open
         .PickProvider { at } => m.pick(at)
         .ToggleHelp => m.help_open = !m.help_open
@@ -189,7 +197,7 @@ fn Model.on(mut m: Model, move msg: Msg) {
         .FlipPathStyle => m.path_style = !m.path_style
         .FlipAutoCopy => { m.config.auto_copy = !m.config.auto_copy; m.act(.Save) }
         .FlipAutoStart => m.act(.AutoStart { on: !m.auto_start })
-        .TestS3 => { m.waiting = true; m.feedback = "Testando…"; m.act(.Test { settings: m.form_s3() }) }
+        .TestS3 => { m.waiting = true; m.feedback = .Testing; m.act(.Test { settings: m.form_s3() }) }
         .SaveS3 => m.save_s3()
         .ConnectDrive => m.connect()
         .DisconnectDrive => {
@@ -197,7 +205,7 @@ fn Model.on(mut m: Model, move msg: Msg) {
             m.fields = blank_fields(GOOGLE_LABELS.len())
             m.act(.Save)
         }
-        .CheckUpdate => { m.update = "Verificando…"; m.act(.CheckUpdate) }
+        .CheckUpdate => { m.update_tag = ""; m.update = .Checking; m.act(.CheckUpdate) }
         .OpenReleases => m.act(.OpenReleases)
     }
 }
@@ -206,7 +214,7 @@ fn Model.on(mut m: Model, move msg: Msg) {
 fn Model.clear(mut m: Model) {
     m.menu_open = false
     m.help_open = false
-    m.feedback = ""
+    m.feedback = .Blank
 }
 
 fn Model.back(mut m: Model) {
@@ -248,7 +256,7 @@ fn Model.copy_link(mut m: Model, url: str) {
 
 fn Model.link_ready(mut m: Model, i: u64) {
     if m.config.auto_copy { m.copy_link(m.items[i].url.clone()) }
-    m.act(.Notify { text: "Link pronto: ${m.items[i].name}" })
+    m.act(.Notify { text: "${m.language.text(.LinkReady)}${m.items[i].name}" })
 }
 
 fn Model.confirm(mut m: Model) {
@@ -271,7 +279,7 @@ fn Model.confirm(mut m: Model) {
                 m.items[i].upload = run
                 m.items[i].target = .Some(provider)
                 m.items[i].percent = 0
-                m.items[i].error = ""
+                m.items[i].error = .Blank
                 m.act(.Upload { run, path, provider })
             }
         }
@@ -324,10 +332,10 @@ fn Model.form_s3(m: Model) -> S3 {
 fn Model.save_s3(mut m: Model) {
     let s = m.form_s3()
     let checked = try s3_bucket(s)
-    if m.value(0) == "" { m.feedback = "Preencha todos os campos obrigatórios."; return }
+    if m.value(0) == "" { m.feedback = .Required; return }
     if checked is .Err(e) { m.feedback = e.message.clone(); return }
     if s.project_id != "" { m.config.supabase = .Some(s) } else { m.config.generic = .Some(s) }
-    m.feedback = "Conexão salva."
+    m.feedback = .Saved
     m.act(.Save)
 }
 
@@ -340,9 +348,9 @@ fn Model.known_credentials(m: Model) -> Option<GoogleCredentials> {
 fn Model.connect(mut m: Model) {
     let typed = GoogleCredentials { client_id: m.value(0), client_secret: m.value(1) }
     let credentials = if typed.client_id == "" && typed.client_secret == "" { m.known_credentials() ?? typed } else { typed }
-    if credentials.client_id == "" || credentials.client_secret == "" { m.feedback = "Preencha os dois campos."; return }
+    if credentials.client_id == "" || credentials.client_secret == "" { m.feedback = .Both; return }
     m.waiting = true
-    m.feedback = "Aguardando autorização no navegador…"
+    m.feedback = .AwaitBrowser
     m.act(.Connect { credentials })
 }
 
@@ -394,7 +402,7 @@ fn Model.hear(mut m: Model, move r: Report) {
         }
         .Connected { sealed } => {
             m.waiting = false
-            m.feedback = ""
+            m.feedback = .Blank
             m.config.drive_account = .Some(sealed)
             m.config.google_credentials = .None
             m.act(.Save)
@@ -402,14 +410,14 @@ fn Model.hear(mut m: Model, move r: Report) {
         }
         .Checked { error } => {
             m.waiting = false
-            m.feedback = error ?? "Conexão verificada."
+            m.feedback = error ?? .Verified
             if m.page == (.Edit { provider: .Drive }) { m.act(.Show) }
         }
         .Update { tag } => {
-            m.update_ready = tag is .Some(_)
-            m.update = if tag is .Some(t) { "Nova versão: $t" } else { "Você está na versão mais recente." }
+            m.update = if tag is .Some(_) { .NewVersion } else { .Latest }
+            m.update_tag = tag ?? ""
         }
-        .UpdateFailed => m.update = "Não foi possível verificar atualizações."
+        .UpdateFailed => { m.update_tag = ""; m.update = .UpdateFailed }
         .Stopped => {}
     }
 }
@@ -418,18 +426,23 @@ fn Model.by_run(m: Model, run: u64) -> Option<u64> { m.items.find_index({ i => i
 fn Model.by_upload(m: Model, run: u64) -> Option<u64> { m.items.find_index({ i => i.upload == run }) }
 
 /// The line under the name of a file.
-fn Item.status(i: Item, now: u64) -> str {
-    if i.upload != 0 { return if i.percent == 0 { "Enviando para a nuvem…" } else { "Enviando para a nuvem · ${i.percent}%" } }
+fn Item.status(i: Item, now: u64, l: Language) -> str {
+    if i.upload != 0 { return if i.percent == 0 { "${l.text(.Uploading)}…" } else { "${l.text(.Uploading)} · ${i.percent}%" } }
     match i.phase {
-        .Idle => "Pronto para compartilhar"
-        .Preparing => "Preparando · ${i.percent}%"
+        .Idle => l.text(.Idle)
+        .Preparing => "${l.text(.Preparing)} · ${i.percent}%"
         .Active => {
             if i.peers > 0 || i.sent > 0 {
-                "${i.peers} ${if i.peers == 1 { "par" } else { "pares" }} · ${bloodrop.core.size_text(i.sent)} enviados · ${bloodrop.core.size_text(i.speed)}/s"
-            } else if now > i.since_ms + NO_PEERS_MS { "Sem pares. Aguarde ou use a nuvem." } else { "Aguardando destinatário" }
+                let count = i.peers
+                let peers = if count == 1 { l.pick("1 peer", "1 par", "1 par", "1 个节点") }
+                    else { l.pick("$count peers", "$count pares", "$count pares", "$count 个节点") }
+                let sent = l.size(i.sent)
+                let total = l.pick("$sent sent", "$sent enviados", "$sent enviados", "已发送 $sent")
+                "$peers · $total · ${l.size(i.speed)}/s"
+            } else if now > i.since_ms + NO_PEERS_MS { l.text(.NoPeers) } else { l.text(.Awaiting) }
         }
-        .Stopped => "Compartilhamento encerrado"
-        .Failed => "Falha na conexão"
-        .Success => if i.provider is .Some(p) { p.label() } else { "Link salvo" }
+        .Stopped => l.text(.Stopped)
+        .Failed => l.text(.Failed)
+        .Success => if i.provider is .Some(p) { p.label(l) } else { l.text(.LinkSaved) }
     }
 }

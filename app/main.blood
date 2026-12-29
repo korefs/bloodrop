@@ -20,8 +20,10 @@ fn run() -> u8 needs {
     let hidden = false
     for a in std.os.args() { if a == "--hidden" { hidden = true } else { files.push(a.clone()) } }
     if !claim_instance(files) { return 0 }
-    let .Some(home) = std.sys.home_dir() else { show_error("O Windows não informou a pasta do usuário."); return 1 }
-    let loaded = load_config(home) catch { ConfigError { message } => { show_error(message); return 1 } }
+    let l = windows_language(Native.ui_language())
+    let .Some(home) = std.sys.home_dir() else { show_error(l.text(.NoHome)); return 1 }
+    let loaded = load_config(home) catch { ConfigError { message } => { show_error(l.text(message)); return 1 } }
+    loaded.system_language = l
     let preset = GoogleCredentials { client_id: std.sys.Env.var("GOOGLE_CLIENT_ID") ?? "", client_secret: std.sys.Env.var("GOOGLE_CLIENT_SECRET") ?? "" }
     let m = open_model(move loaded, preset, has_auto_start())
     m.now = now_ms()
@@ -48,7 +50,7 @@ fn run() -> u8 needs {
                 changed = true
                 match event {
                     .TrayClick => { if d.is_visible() { m.act(.Hide) } else { m.act(.Show) } }
-                    .TrayMenu => match d.menu() {
+                    .TrayMenu => match d.menu(m.language) {
                         1 => m.act(.Show)
                         2 => { if m.busy() { m.act(.Show) }; m.on(.AskQuit) }
                         _ => {}
@@ -67,7 +69,7 @@ fn run() -> u8 needs {
                             d.place()
                             let _ = r.with_window(.Panel) { mut w => w.set_visible(true) }
                         }
-                        .Save => { if !save_config(home, m.to_save()) { m.notice = "Não foi possível salvar as configurações." } }
+                        .Save => { if !save_config(home, m.to_save()) { m.notice = .SaveFailed } }
                         .Quit => {
                             let _ = save_config(home, m.to_save())
                             d.hide_tray()
@@ -102,12 +104,12 @@ fn perform(mut m: Model, d: Desk, b: Backend, e: Effect) needs { Native, Memory 
         .Prepare { run, path } => { let _ = b.jobs.send(.Prepare { id: run, path: path.clone() }) }
         .StopShare { run } => { b.cancel(run); let _ = b.engine.send(.Stop { id: run }) }
         .Upload { run, path, provider } => { let _ = b.jobs.send(.Upload { id: run, path: path.clone(), provider, config: m.config.clone() }) }
-        .Copy { text } => { if !d.put_text(text) { m.copied = ""; m.notice = "Não foi possível copiar o link." } }
+        .Copy { text } => { if !d.put_text(text) { m.copied = ""; m.notice = .CopyFailed } }
         .Notify { text } => d.notify(text)
         .PickFiles => m.add(d.pick_files())
-        .Connect { credentials } => { let _ = b.jobs.send(.Connect { credentials: credentials.clone() }) }
+        .Connect { credentials } => { let _ = b.jobs.send(.Connect { credentials: credentials.clone(), language: m.language }) }
         .Test { settings } => { let _ = b.jobs.send(.Test { settings: settings.clone() }) }
-        .AutoStart { on } => { if set_auto_start(on) { m.auto_start = on } else { m.notice = "O Windows não aceitou a mudança." } }
+        .AutoStart { on } => { if set_auto_start(on) { m.auto_start = on } else { m.notice = .WindowsDenied } }
         .CheckUpdate => { let _ = b.jobs.send(.CheckUpdate) }
         .OpenReleases => { let _ = open_in_browser(RELEASES_PAGE) }
         .Hide | .Show | .Save | .Quit => {}

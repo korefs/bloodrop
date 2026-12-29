@@ -5,7 +5,7 @@ namespace bloodrop.app
 enum Job {
     Prepare { id: u64, path: str }
     Upload { id: u64, path: str, provider: Provider, config: Config }
-    Connect { credentials: GoogleCredentials }
+    Connect { credentials: GoogleCredentials, language: Language }
     Test { settings: S3 }
     CheckUpdate
 }
@@ -120,8 +120,8 @@ fn WorkerSeat.run(s: WorkerSeat, move job: Job) needs { WinHttp, Vault, Native, 
             })
             let _ = s.ui.send(match move url { .Ok(url) => .Uploaded { id, url }, .Err(e) => .UploadFailed { id, message: e.message } })
         }
-        .Connect { credentials } => {
-            let sealed = try connect_drive(credentials, s.services, { url => open_in_browser(url) })
+        .Connect { credentials, language } => {
+            let sealed = try connect_drive(credentials, s.services, language, { url => open_in_browser(url) })
             let _ = s.ui.send(match move sealed { .Ok(sealed) => .Connected { sealed }, .Err(e) => .Checked { error: .Some(e.message) } })
         }
         .Test { settings } => {

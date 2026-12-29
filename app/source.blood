@@ -2,7 +2,7 @@
 /// and any change since it was chosen stops the transfer.
 namespace bloodrop.app
 
-pub struct Unreadable { pub message: str }
+pub struct Unreadable { pub message: Label }
 
 @derive(Eq)
 pub struct Source {
@@ -19,9 +19,9 @@ pub fn base_name(path: str) -> str {
 }
 
 pub fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { Unreadable } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Unreadable { message: "Arquivo não encontrado." } }
-    if !(st.kind is .File) { fail Unreadable { message: "Escolha um arquivo, não uma pasta." } }
-    if st.len == 0 { fail Unreadable { message: "O arquivo está vazio." } }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Unreadable { message: .MissingFile } }
+    if !(st.kind is .File) { fail Unreadable { message: .Folder } }
+    if st.len == 0 { fail Unreadable { message: .EmptyFile } }
     Source { path: path.clone(), size: st.len, modified: st.modified.ns }
 }
 
@@ -37,17 +37,17 @@ pub fn Source.read_all(s: Source, ranges: [(u64, u64)]) -> std.bytes.Bytes needs
         let fd = std.sys.Fs.open(s.path, .Read)?
         defer { let _ = try std.sys.Fs.close(move fd) }
         let st = std.sys.Fs.stat_fd(fd)?
-        if st.len != s.size || st.modified.ns != s.modified { fail Unreadable { message: "Arquivo alterado. Compartilhe de novo." } }
+        if st.len != s.size || st.modified.ns != s.modified { fail Unreadable { message: .Changed } }
         for (at, len) in ranges {
             let done: u64 = 0
             while done < len {
                 let n = std.sys.Fs.read_at(fd, at + done, len - done, mut out)?
-                if n == 0 { fail Unreadable { message: "Arquivo alterado. Compartilhe de novo." } }
+                if n == 0 { fail Unreadable { message: .Changed } }
                 done += n
             }
         }
     } catch {
-        std.sys.IoError { .. } => fail Unreadable { message: "Não foi possível ler o arquivo." }
+        std.sys.IoError { .. } => fail Unreadable { message: .ReadFailed }
         _ => ?
     }
     out

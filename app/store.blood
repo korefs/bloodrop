@@ -13,8 +13,8 @@ fn Provider.key(p: Provider) -> str {
     match p { .Drive => "googledrive", .Generic => "s3_generic", .Supabase => "s3_supabase", .Zero => "0x0" }
 }
 
-fn Provider.label(p: Provider) -> str {
-    match p { .Drive => "Google Drive", .Generic => "S3 compatível", .Supabase => "Supabase", .Zero => "0x0.st" }
+fn Provider.label(p: Provider, l: Language) -> str {
+    match p { .Drive => "Google Drive", .Generic => l.text(.Compatible), .Supabase => "Supabase", .Zero => "0x0.st" }
 }
 
 fn provider_of(key: Option<str>) -> Option<Provider> {
@@ -50,6 +50,7 @@ struct GoogleCredentials { client_id: str = "", client_secret: str = "" }
 
 @derive(std.Json, Eq) @std.Json(rename_all: "camelCase")
 struct Config {
+    language: str = ""
     auto_copy: bool = false
     @std.Json(omit_empty: true) fallback: Option<str> = .None
     @std.Json(rename: "s3Generic", omit_empty: true) generic: Option<S3> = .None
@@ -85,9 +86,9 @@ fn restore(s: Saved) -> Saved {
     Saved { state: "success", url: .Some(url.clone()), provider: s.provider.clone(), ..plain }
 }
 
-struct Loaded { config: Config, notice: str = "" }
+struct Loaded { config: Config, system_language: Language = .En, notice: Label = .Blank }
 
-struct ConfigError { message: str }
+struct ConfigError { message: Label }
 
 fn config_path(home: str) -> str { "$home\\.bloodrop\\config.json" }
 
@@ -96,11 +97,11 @@ fn config_path(home: str) -> str { "$home\\.bloodrop\\config.json" }
 /// configuration, because the next save would destroy it.
 fn load_config(home: str) -> Loaded needs { std.sys.Fs } fails { ConfigError } {
     let own = read_config(config_path(home)) catch {
-        ConfigError { .. } => fail ConfigError { message: "Não foi possível ler ~/.bloodrop/config.json. Confira o arquivo antes de abrir o app novamente." }
+        ConfigError { .. } => fail ConfigError { message: .ConfigRead }
     }
     if own is .Some(config) { return Loaded { config } }
     let old = read_config("$home\\.fastdrop\\config.json") catch {
-        ConfigError { .. } => return Loaded { config: Config {}, notice: "Não foi possível importar a configuração do FastDrop." }
+        ConfigError { .. } => return Loaded { config: Config {}, notice: .ImportFailed }
     }
     let .Some(config) = old else { return Loaded { config: Config {} } }
     // FastDrop sealed this with a key that only it can open.
@@ -110,9 +111,9 @@ fn load_config(home: str) -> Loaded needs { std.sys.Fs } fails { ConfigError } {
 
 fn read_config(path: str) -> Option<Config> needs { std.sys.Fs } fails { ConfigError } {
     let data = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => if kind is .NotFound { return .None } else { fail ConfigError { message: "" } }
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return .None } else { fail ConfigError { message: .ConfigRead } }
     }
-    let config = std.json.decode_bytes<Config>(data) catch { std.json.Bad { .. } => fail ConfigError { message: "" } }
+    let config = std.json.decode_bytes<Config>(data) catch { std.json.Bad { .. } => fail ConfigError { message: .ConfigRead } }
     config.upload_history = config.upload_history.map({ s => restore(s) })
     .Some(config)
 }

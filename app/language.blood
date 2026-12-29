@@ -1,0 +1,303 @@
+/// Keep message IDs until the panel draws them, including errors from background jobs.
+namespace bloodrop.app
+
+@derive(Copy, Eq)
+enum Language { En, Pt, Es, Zh }
+
+const LANGUAGES: [Language; 4] = [.En, .Pt, .Es, .Zh]
+
+fn Language.tag(l: Language) -> str { l.pick("en", "pt-BR", "es", "zh-CN") }
+fn Language.name(l: Language) -> str { l.pick("English", "Português", "Español", "简体中文") }
+
+fn Language.pick(l: Language, en: str, pt_br: str, es: str, zh: str) -> str {
+    match l { .En => en.clone(), .Pt => pt_br.clone(), .Es => es.clone(), .Zh => zh.clone() }
+}
+
+/// The low 10 bits of a Windows LANGID identify the primary language.
+fn windows_language(id: u16) -> Language {
+    match id & 0x03ff { 0x16 => .Pt, 0x0a => .Es, 0x04 => .Zh, _ => .En }
+}
+
+fn language_for(tag: str, fallback: Language) -> Language {
+    for l in LANGUAGES { if l.tag() == tag { return l } }
+    fallback
+}
+
+@derive(Copy, Eq)
+pub enum Label {
+    Blank
+    Language
+    Settings
+    Hide
+    Direct
+    Add
+    Transfers
+    KeepOpen
+    Public
+    Select
+    Drag
+    Browse
+    RemoveItem
+    Copied
+    CopyLink
+    Retry
+    Share
+    Stop
+    UseP2P
+    Cloud
+    QuitTitle
+    QuitWarning
+    Quit
+    RemoveTitle
+    RemoveWarning
+    Remove
+    UploadTitle
+    ChooseProvider
+    NewLink
+    UploadWarning
+    Upload
+    Cancel
+    Provider
+    NotConfigured
+    FreeWarning
+    Back
+    Connections
+    Primary
+    NoAccount
+    Configured
+    Configure
+    Fallback
+    NoneSelected
+    ConfirmFirst
+    General
+    AutoCopy
+    AutoStart
+    Version
+    Download
+    Check
+    QuitApp
+    DriveConnected
+    Disconnect
+    DriveSetup
+    Known
+    Waiting
+    Connect
+    StorageHelp
+    Project
+    PathStyle
+    Test
+    Save
+    Endpoint
+    Region
+    Bucket
+    Access
+    Secret
+    BaseUrl
+    ClientId
+    ClientSecret
+    Compatible
+    Open
+    Testing
+    Checking
+    LinkReady
+    Saved
+    Both
+    AwaitBrowser
+    Verified
+    NewVersion
+    Latest
+    UpdateFailed
+    Uploading
+    Idle
+    Preparing
+    NoPeers
+    Awaiting
+    Stopped
+    Failed
+    LinkSaved
+    NoHome
+    SaveFailed
+    WindowsDenied
+    ConfigRead
+    ImportFailed
+    BadProject
+    BadUrl
+    Denied
+    MissingBucket
+    Refused { code: u32 }
+    DeleteDenied
+    GoogleDenied
+    Unexpected
+    DriveDenied
+    DriveInterrupted
+    DrivePrivate
+    Reconnect
+    VaultFailed
+    BrowserFailed
+    AuthorizationCancelled
+    AuthorizationExpired
+    LocalPort
+    ReturnToApp
+    RandomFailed
+    MissingFile
+    Folder
+    EmptyFile
+    Changed
+    ReadFailed
+    Https
+    ConnectionFailed
+    Offline
+    NoResponse
+    Interrupted
+    Cancelled
+    ResponseLost
+    TooLarge
+    Tracker
+    CopyFailed
+    ZeroDenied
+    Required
+    DriveNoLink
+    NoRefresh
+}
+
+fn Language.text(l: Language, key: Label) -> str {
+    match key {
+        .Blank => ""
+        .Language => l.pick("Language", "Idioma", "Idioma", "语言")
+        .Settings => l.pick("Settings", "Configurações", "Ajustes", "设置")
+        .Hide => l.pick("Hide window", "Ocultar janela", "Ocultar ventana", "隐藏窗口")
+        .Direct => l.pick("Direct connection", "Conexão direta", "Conexión directa", "直连")
+        .Add => l.pick("Add files", "Adicionar arquivos", "Añadir archivos", "添加文件")
+        .Transfers => l.pick("Transfers", "Transferências", "Transferencias", "传输")
+        .KeepOpen => l.pick("via P2P · Keep Bloodrop open.", "em P2P · Mantenha o Bloodrop aberto.", "por P2P · Mantén Bloodrop abierto.", "个 P2P 共享 · 请保持 Bloodrop 运行。")
+        .Public => l.pick("Anyone with the link can download the file.", "Qualquer pessoa com o link pode baixar.", "Cualquiera con el enlace puede descargar el archivo.", "任何获得链接的人都可以下载文件。")
+        .Select => l.pick("Select files", "Selecionar arquivos", "Seleccionar archivos", "选择文件")
+        .Drag => l.pick("Drop files here", "Arraste arquivos aqui", "Arrastra archivos aquí", "将文件拖到此处")
+        .Browse => l.pick("or browse your computer", "ou escolha no computador", "o elígelos en tu equipo", "或从电脑中选择")
+        .RemoveItem => l.pick("Remove from list", "Remover da lista", "Quitar de la lista", "从列表中移除")
+        .Copied => l.pick("Copied", "Copiado", "Copiado", "已复制")
+        .CopyLink => l.pick("Copy link", "Copiar link", "Copiar enlace", "复制链接")
+        .Retry => l.pick("Retry P2P", "Tentar P2P", "Reintentar P2P", "重试 P2P")
+        .Share => l.pick("Share", "Compartilhar", "Compartir", "共享")
+        .Stop => l.pick("Stop", "Parar", "Detener", "停止")
+        .UseP2P => l.pick("Use P2P", "Usar P2P", "Usar P2P", "使用 P2P")
+        .Cloud => l.pick("Cloud", "Nuvem", "Nube", "云端")
+        .QuitTitle => l.pick("Quit Bloodrop?", "Sair do Bloodrop?", "¿Salir de Bloodrop?", "退出 Bloodrop？")
+        .QuitWarning => l.pick("Quit and stop all local transfers?", "Sair e interromper todos os envios locais?", "¿Salir y detener todos los envíos locales?", "要退出并停止所有本地传输吗？")
+        .Quit => l.pick("Quit", "Sair", "Salir", "退出")
+        .RemoveTitle => l.pick("Remove from list?", "Remover da lista?", "¿Quitar de la lista?", "从列表中移除？")
+        .RemoveWarning => l.pick("This stops local sharing. The original file and any cloud copies stay intact.", "Isso encerra o envio local, sem apagar o arquivo original ou cópias na nuvem.", "Se detendrá el envío local. Se conservarán el archivo original y las copias en la nube.", "这将停止本地共享，原文件和云端副本都会保留。")
+        .Remove => l.pick("Remove", "Remover", "Quitar", "移除")
+        .UploadTitle => l.pick("Upload a copy to the cloud?", "Enviar uma cópia à nuvem?", "¿Subir una copia a la nube?", "上传副本到云端？")
+        .ChooseProvider => l.pick("Choose a provider", "Escolher provedor", "Elegir proveedor", "选择服务商")
+        .NewLink => l.pick("Anyone with the new link can download the file. Send it to the recipient.", "Qualquer pessoa com o novo link poderá baixar o arquivo. Envie esse link ao destinatário.", "Cualquiera con el nuevo enlace podrá descargar el archivo. Envíalo al destinatario.", "任何获得新链接的人都可以下载文件。请将新链接发送给接收方。")
+        .UploadWarning => l.pick("Once uploaded, P2P sharing stops, including any downloads in progress.", "Após o upload, o envio P2P local vai parar, mesmo se houver downloads em andamento.", "Al terminar la subida se detendrá el envío P2P, incluidas las descargas en curso.", "上传完成后将停止 P2P 共享，正在进行的下载也会中断。")
+        .Upload => l.pick("Upload copy", "Enviar cópia", "Subir copia", "上传副本")
+        .Cancel => l.pick("Cancel", "Cancelar", "Cancelar", "取消")
+        .Provider => l.pick("Provider", "Provedor", "Proveedor", "服务商")
+        .NotConfigured => l.pick("Not configured", "Não configurado", "Sin configurar", "未配置")
+        .FreeWarning => l.pick("Free service. Avoid sharing sensitive files. The provider controls retention and access.", "Provedor gratuito. Evite compartilhar arquivos extremamente privados. A retenção e o acesso dependem do provedor.", "Servicio gratuito. Evita compartir archivos privados. El proveedor controla el acceso y la conservación.", "免费服务。请勿共享敏感文件。保留期限和访问权限由服务商决定。")
+        .Back => l.pick("Back", "Voltar", "Volver", "返回")
+        .Connections => l.pick("Connections", "Conexões", "Conexiones", "连接")
+        .Primary => l.pick("Primary", "Principal", "Principal", "主要")
+        .NoAccount => l.pick("No account needed", "Sem conta", "Sin cuenta", "无需账号")
+        .Configured => l.pick("Configured", "Configurado", "Configurado", "已配置")
+        .Configure => l.pick("Set up", "Configurar", "Configurar", "配置")
+        .Fallback => l.pick("Fallback", "Alternativa", "Alternativa", "备用服务")
+        .NoneSelected => l.pick("None", "Nenhuma", "Ninguna", "无")
+        .ConfirmFirst => l.pick("If the direct connection fails, Bloodrop will ask before uploading a copy to the cloud.", "Se a conexão direta falhar, o Bloodrop pedirá sua confirmação antes de enviar uma cópia à nuvem.", "Si falla la conexión directa, Bloodrop pedirá confirmación antes de subir una copia a la nube.", "如果直连失败，Bloodrop 会先征得你的同意再上传副本到云端。")
+        .General => l.pick("General", "Geral", "General", "常规")
+        .AutoCopy => l.pick("Copy link automatically", "Copiar link automaticamente", "Copiar enlace automáticamente", "自动复制链接")
+        .AutoStart => l.pick("Start with Windows", "Iniciar com o Windows", "Iniciar con Windows", "随 Windows 启动")
+        .Version => l.pick("Version $VERSION", "Versão $VERSION", "Versión $VERSION", "版本 $VERSION")
+        .Download => l.pick("Download", "Baixar", "Descargar", "下载")
+        .Check => l.pick("Check", "Verificar", "Comprobar", "检查更新")
+        .QuitApp => l.pick("Quit Bloodrop", "Sair do Bloodrop", "Salir de Bloodrop", "退出 Bloodrop")
+        .DriveConnected => l.pick("Google Drive is connected. Disconnecting removes the authorization saved on this device.", "Google Drive conectado. Desconectar remove a autorização salva neste dispositivo.", "Google Drive conectado. Al desconectar se eliminará la autorización guardada en este dispositivo.", "已连接 Google Drive。断开连接将移除此设备上保存的授权。")
+        .Disconnect => l.pick("Disconnect", "Desconectar", "Desconectar", "断开连接")
+        .DriveSetup => l.pick("Enable the Google Drive API in Google Cloud and create a desktop OAuth client. Your browser will open so you can authorize Bloodrop.", "Ative a API do Google Drive no Google Cloud e crie um cliente OAuth para computador. O navegador abrirá para autorizar o Bloodrop.", "Activa la API de Google Drive en Google Cloud y crea un cliente OAuth de escritorio. Se abrirá el navegador para autorizar a Bloodrop.", "在 Google Cloud 中启用 Google Drive API 并创建桌面版 OAuth 客户端。浏览器将打开以便你授权 Bloodrop。")
+        .Known => l.pick("Leave both fields blank to use the configured credentials.", "Deixe os dois campos vazios para usar as credenciais já configuradas.", "Deja ambos campos en blanco para usar las credenciales configuradas.", "将两个字段留空即可使用已配置的凭据。")
+        .Waiting => l.pick("Waiting for authorization…", "Aguardando autorização…", "Esperando autorización…", "正在等待授权…")
+        .Connect => l.pick("Connect Google Drive", "Conectar Google Drive", "Conectar Google Drive", "连接 Google Drive")
+        .StorageHelp => l.pick("Use a publicly readable bucket. S3 keys are saved in local settings on this computer.", "Use um bucket com leitura pública. As chaves S3 são salvas na configuração local deste computador.", "Usa un bucket de lectura pública. Las claves S3 se guardan en la configuración local de este equipo.", "请使用可公开读取的存储桶。S3 密钥将保存在本机的配置文件中。")
+        .Project => l.pick("Project ID", "Identificador do projeto", "ID del proyecto", "项目 ID")
+        .PathStyle => l.pick("Use path-style URLs", "Usar caminho do bucket", "Usar URL de estilo ruta", "使用路径样式的 URL")
+        .Test => l.pick("Test connection", "Testar conexão", "Probar conexión", "测试连接")
+        .Save => l.pick("Save", "Salvar", "Guardar", "保存")
+        .Endpoint => l.pick("HTTPS endpoint", "Endpoint HTTPS", "Endpoint HTTPS", "HTTPS 端点")
+        .Region => l.pick("Region", "Região", "Región", "区域")
+        .Bucket => l.pick("Bucket", "Bucket", "Bucket", "存储桶")
+        .Access => l.pick("Access key", "Chave de acesso", "Clave de acceso", "访问密钥 ID")
+        .Secret => l.pick("Secret key", "Chave secreta", "Clave secreta", "访问密钥密码")
+        .BaseUrl => l.pick("Public base URL (optional)", "URL pública base (opcional)", "URL base pública (opcional)", "公共基础 URL（可选）")
+        .ClientId => l.pick("Client ID", "Client ID", "ID de cliente", "客户端 ID")
+        .ClientSecret => l.pick("Client secret", "Client secret", "Secreto de cliente", "客户端密钥")
+        .Compatible => l.pick("S3-compatible storage", "S3 compatível", "Almacenamiento S3", "兼容 S3 的存储")
+        .Open => l.pick("Open Bloodrop", "Abrir o Bloodrop", "Abrir Bloodrop", "打开 Bloodrop")
+        .Testing => l.pick("Testing…", "Testando…", "Probando…", "正在测试…")
+        .Checking => l.pick("Checking…", "Verificando…", "Comprobando…", "正在检查…")
+        .LinkReady => l.pick("Link ready: ", "Link pronto: ", "Enlace listo: ", "链接已就绪：")
+        .Saved => l.pick("Connection saved.", "Conexão salva.", "Conexión guardada.", "连接已保存。")
+        .Both => l.pick("Fill in both fields.", "Preencha os dois campos.", "Rellena ambos campos.", "请填写两个字段。")
+        .AwaitBrowser => l.pick("Waiting for authorization in your browser…", "Aguardando autorização no navegador…", "Esperando autorización en el navegador…", "正在等待浏览器授权…")
+        .Verified => l.pick("Connection verified.", "Conexão verificada.", "Conexión verificada.", "连接已验证。")
+        .NewVersion => l.pick("New version: ", "Nova versão: ", "Nueva versión: ", "新版本：")
+        .Latest => l.pick("You’re up to date.", "Você está na versão mais recente.", "Tienes la última versión.", "已是最新版本。")
+        .UpdateFailed => l.pick("Couldn’t check for updates.", "Não foi possível verificar atualizações.", "No se pudieron buscar actualizaciones.", "无法检查更新。")
+        .Uploading => l.pick("Uploading to the cloud", "Enviando para a nuvem", "Subiendo a la nube", "正在上传到云端")
+        .Idle => l.pick("Ready to share", "Pronto para compartilhar", "Listo para compartir", "准备共享")
+        .Preparing => l.pick("Preparing", "Preparando", "Preparando", "正在准备")
+        .NoPeers => l.pick("No peers. Wait or use the cloud.", "Sem pares. Aguarde ou use a nuvem.", "Sin pares. Espera o usa la nube.", "暂无节点。请稍候或使用云端。")
+        .Awaiting => l.pick("Waiting for recipient", "Aguardando destinatário", "Esperando al destinatario", "等待接收方")
+        .Stopped => l.pick("Sharing stopped", "Compartilhamento encerrado", "Envío detenido", "已停止共享")
+        .Failed => l.pick("Connection failed", "Falha na conexão", "Error de conexión", "连接失败")
+        .LinkSaved => l.pick("Link saved", "Link salvo", "Enlace guardado", "链接已保存")
+        .NoHome => l.pick("Windows couldn’t locate your user folder.", "O Windows não informou a pasta do usuário.", "Windows no encontró tu carpeta de usuario.", "Windows 找不到用户文件夹。")
+        .SaveFailed => l.pick("Couldn’t save settings.", "Não foi possível salvar as configurações.", "No se pudieron guardar los ajustes.", "无法保存设置。")
+        .WindowsDenied => l.pick("Windows rejected the change.", "O Windows não aceitou a mudança.", "Windows rechazó el cambio.", "Windows 拒绝了更改。")
+        .ConfigRead => l.pick("Couldn’t read ~/.bloodrop/config.json. Check the file before reopening the app.", "Não foi possível ler ~/.bloodrop/config.json. Confira o arquivo antes de abrir o app novamente.", "No se pudo leer ~/.bloodrop/config.json. Revisa el archivo antes de volver a abrir la aplicación.", "无法读取 ~/.bloodrop/config.json。请检查文件后重新打开应用。")
+        .ImportFailed => l.pick("Couldn’t import FastDrop settings.", "Não foi possível importar a configuração do FastDrop.", "No se pudieron importar los ajustes de FastDrop.", "无法导入 FastDrop 设置。")
+        .BadProject => l.pick("Invalid project ID.", "Identificador do projeto inválido.", "ID de proyecto no válido.", "项目 ID 无效。")
+        .BadUrl => l.pick("Invalid address.", "Endereço inválido.", "Dirección no válida.", "地址无效。")
+        .Denied => l.pick("Storage access denied. Check your keys and permissions.", "O armazenamento negou o acesso. Confira as chaves e as permissões.", "Acceso denegado. Revisa las claves y los permisos.", "存储服务拒绝访问。请检查密钥和权限。")
+        .MissingBucket => l.pick("Bucket not found.", "O bucket não foi encontrado.", "No se encontró el bucket.", "找不到存储桶。")
+        .Refused { code } => l.pick("Storage request rejected (code $code).", "O armazenamento recusou o pedido (código $code).", "El servicio rechazó la solicitud (código $code).", "存储服务拒绝了请求（代码 $code）。")
+        .DeleteDenied => l.pick("Connected, but permission to delete the test file was denied.", "Conectado, mas sem permissão para apagar o arquivo de teste.", "Conexión correcta, pero sin permiso para eliminar el archivo de prueba.", "连接成功，但无权删除测试文件。")
+        .GoogleDenied => l.pick("Google denied authorization. Reconnect Drive.", "O Google recusou a autorização. Conecte o Drive novamente.", "Google denegó la autorización. Vuelve a conectar Drive.", "Google 拒绝授权。请重新连接 Drive。")
+        .Unexpected => l.pick("Unexpected server response.", "Resposta inesperada do servidor.", "Respuesta inesperada del servidor.", "服务器响应异常。")
+        .DriveDenied => l.pick("Google Drive rejected the upload.", "O Google Drive recusou o envio.", "Google Drive rechazó la subida.", "Google Drive 拒绝了上传。")
+        .DriveInterrupted => l.pick("Google Drive interrupted the upload.", "O Google Drive interrompeu o envio.", "Google Drive interrumpió la subida.", "Google Drive 中断了上传。")
+        .DrivePrivate => l.pick("The file was uploaded, but Google Drive didn’t enable link sharing.", "O arquivo foi enviado, mas o Google Drive não liberou o link.", "El archivo se subió, pero Google Drive no permitió compartir el enlace.", "文件已上传，但 Google Drive 未启用链接共享。")
+        .Reconnect => l.pick("Reconnect Google Drive.", "Conecte o Google Drive novamente.", "Vuelve a conectar Google Drive.", "请重新连接 Google Drive。")
+        .VaultFailed => l.pick("Windows couldn’t protect the authorization.", "O Windows não protegeu a autorização.", "Windows no pudo proteger la autorización.", "Windows 无法保护授权信息。")
+        .BrowserFailed => l.pick("Couldn’t open the browser.", "Não foi possível abrir o navegador.", "No se pudo abrir el navegador.", "无法打开浏览器。")
+        .AuthorizationCancelled => l.pick("Authorization canceled.", "Autorização cancelada.", "Autorización cancelada.", "授权已取消。")
+        .AuthorizationExpired => l.pick("Authorization timed out.", "O tempo para autorizar acabou.", "Se agotó el tiempo de autorización.", "授权超时。")
+        .LocalPort => l.pick("Windows couldn’t open a local port.", "O Windows não abriu uma porta local.", "Windows no pudo abrir un puerto local.", "Windows 无法打开本地端口。")
+        .ReturnToApp => l.pick("Return to Bloodrop to check the connection. You can close this tab.", "Volte ao Bloodrop para conferir a conexão. Você pode fechar esta aba.", "Vuelve a Bloodrop para comprobar la conexión. Puedes cerrar esta pestaña.", "请返回 Bloodrop 查看连接状态。可以关闭此标签页。")
+        .RandomFailed => l.pick("Windows couldn’t generate an identifier.", "O Windows não gerou um identificador.", "Windows no pudo generar un identificador.", "Windows 无法生成标识符。")
+        .MissingFile => l.pick("File not found.", "Arquivo não encontrado.", "Archivo no encontrado.", "找不到文件。")
+        .Folder => l.pick("Choose a file instead of a folder.", "Escolha um arquivo, não uma pasta.", "Elige un archivo en lugar de una carpeta.", "请选择文件而非文件夹。")
+        .EmptyFile => l.pick("The file is empty.", "O arquivo está vazio.", "El archivo está vacío.", "文件为空。")
+        .Changed => l.pick("The file changed. Share it again.", "Arquivo alterado. Compartilhe de novo.", "El archivo cambió. Vuelve a compartirlo.", "文件已更改。请重新共享。")
+        .ReadFailed => l.pick("Couldn’t read the file.", "Não foi possível ler o arquivo.", "No se pudo leer el archivo.", "无法读取文件。")
+        .Https => l.pick("The address must use HTTPS.", "O endereço precisa usar HTTPS.", "La dirección debe usar HTTPS.", "地址必须使用 HTTPS。")
+        .ConnectionFailed => l.pick("Windows couldn’t open the connection.", "O Windows não abriu a conexão.", "Windows no pudo abrir la conexión.", "Windows 无法建立连接。")
+        .Offline => l.pick("Couldn’t connect to the server.", "Sem conexão com o servidor.", "No se pudo conectar al servidor.", "无法连接到服务器。")
+        .NoResponse => l.pick("The server didn’t respond.", "O servidor não respondeu.", "El servidor no respondió.", "服务器未响应。")
+        .Interrupted => l.pick("Upload interrupted.", "O envio foi interrompido.", "Se interrumpió la subida.", "上传中断。")
+        .Cancelled => l.pick("Upload canceled.", "Envio cancelado.", "Subida cancelada.", "上传已取消。")
+        .ResponseLost => l.pick("The response was interrupted.", "A resposta foi interrompida.", "Se interrumpió la respuesta.", "响应中断。")
+        .TooLarge => l.pick("Response too large.", "Resposta grande demais.", "Respuesta demasiado grande.", "响应过大。")
+        .Tracker => l.pick("Tracker unavailable.", "Tracker indisponível.", "Tracker no disponible.", "跟踪服务器不可用。")
+        .CopyFailed => l.pick("Couldn’t copy the link.", "Não foi possível copiar o link.", "No se pudo copiar el enlace.", "无法复制链接。")
+        .ZeroDenied => l.pick("0x0.st rejected the file.", "O 0x0.st recusou o arquivo.", "0x0.st rechazó el archivo.", "0x0.st 拒绝了该文件。")
+        .Required => l.pick("Fill in all required fields.", "Preencha todos os campos obrigatórios.", "Rellena todos los campos obligatorios.", "请填写所有必填项。")
+        .DriveNoLink => l.pick("Google Drive didn’t return a link.", "O Google Drive não retornou o link.", "Google Drive no devolvió el enlace.", "Google Drive 未返回链接。")
+        .NoRefresh => l.pick("Google didn’t grant ongoing access.", "O Google não autorizou o acesso contínuo.", "Google no autorizó el acceso continuo.", "Google 未授予持续访问权限。")
+    }
+}
+
+fn Language.size(l: Language, bytes: u64) -> str {
+    bloodrop.core.format_size(bytes, l == .Pt || l == .Es)
+}

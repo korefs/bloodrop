@@ -1,7 +1,7 @@
 namespace bloodrop.app
 
 fn model_with(path: str) -> Model {
-    let m = Model {}
+    let m = Model { language: .Pt }
     m.add([path.clone()])
     m.effects = []
     m
@@ -30,14 +30,14 @@ test "a share gives its link, copies it when asked and notifies" {
     let run = m.items[0].run
     assert m.effects == [Effect.Prepare { run, path: "C:\\a.txt" }]
     m.hear(.Hashing { id: run, percent: 40 })
-    assert m.items[0].status(0) == "Preparando · 40%"
+    assert m.items[0].status(0, .Pt) == "Preparando · 40%"
     m.hear(.Sharing { id: run, link: "https://link/1" })
-    assert m.items[0].status(0) == "Aguardando destinatário"
-    assert m.items[0].status(NO_PEERS_MS + 1) == "Sem pares. Aguarde ou use a nuvem."
+    assert m.items[0].status(0, .Pt) == "Aguardando destinatário"
+    assert m.items[0].status(NO_PEERS_MS + 1, .Pt) == "Sem pares. Aguarde ou use a nuvem."
     assert m.effects.contains(Effect.Copy { text: "https://link/1" })
     assert m.effects.contains(Effect.Notify { text: "Link pronto: a.txt" })
     m.hear(.Traffic { id: run, peers: 1, sent: 1536, speed: 0 })
-    assert m.items[0].status(0).starts_with("1 par · 1,5 KB enviados")
+    assert m.items[0].status(0, .Pt).starts_with("1 par · 1,5 KB enviados")
 }
 
 test "news from a stopped share is ignored" {
@@ -46,8 +46,8 @@ test "news from a stopped share is ignored" {
     m.on(.Stop { id: m.items[0].id })
     assert m.effects == [Effect.StopShare { run: old }]
     m.hear(.Sharing { id: old, link: "https://link/late" })
-    m.hear(.Failed { id: old, message: "x" })
-    assert m.items[0].phase == .Stopped && m.items[0].url == "" && m.items[0].error == ""
+    m.hear(.Failed { id: old, message: .Offline })
+    assert m.items[0].phase == .Stopped && m.items[0].url == "" && m.items[0].error == .Blank
 }
 
 test "an upload always needs a confirmation and a configured provider" {
@@ -69,9 +69,9 @@ test "a failed upload keeps the direct share alive" {
     m.on(.PickProvider { at: 4 })
     m.on(.Confirm)
     m.effects = []
-    m.hear(.UploadFailed { id: m.items[0].upload, message: "Sem conexão." })
+    m.hear(.UploadFailed { id: m.items[0].upload, message: .Offline })
     assert m.items[0].phase == .Active && m.items[0].run != 0 && m.items[0].url == "https://link/1"
-    assert m.items[0].error == "Sem conexão." && m.effects.len() == 0
+    assert m.items[0].error == .Offline && m.effects.len() == 0
 }
 
 test "the direct share stops only once the cloud link exists" {
@@ -84,7 +84,7 @@ test "the direct share stops only once the cloud link exists" {
     m.hear(.Uploaded { id: m.items[0].upload, url: "https://0x0.st/abc" })
     assert m.effects.contains(Effect.StopShare { run })
     assert m.items[0].phase == .Success && m.items[0].url == "https://0x0.st/abc"
-    assert m.items[0].status(0) == "0x0.st"
+    assert m.items[0].status(0, .Pt) == "0x0.st"
 }
 
 test "only cloud links survive a restart" {
@@ -149,4 +149,36 @@ test "the file picker gives one path or a folder with names" {
     let many: Vec<u16> = []
     for part in ["C:\\", "a.txt", "b ç.txt", ""] { for u in wide(part) { many.push(u) } }
     assert picked_paths(many) == ["C:\\a.txt", "C:\\b ç.txt"]
+}
+
+test "Windows languages and saved preferences" {
+    assert windows_language(0x0416) == .Pt
+    assert windows_language(0x080a) == .Es
+    assert windows_language(0x0804) == .Zh
+    assert windows_language(0x040c) == .En
+    assert language_for("unknown", .Es) == .Es
+    let m = open_model(Loaded { config: Config {}, system_language: .Pt }, GoogleCredentials {}, false)
+    assert m.language == .Pt
+    for language in LANGUAGES {
+        m.on(.SetLanguage { language })
+        assert m.language == language && m.effects.contains(.Save)
+        let config = std.json.decode<Config>(std.json.encode(m.to_save()))?
+        let restored = open_model(Loaded { config, system_language: .Es }, GoogleCredentials {}, false)
+        assert restored.language == language
+    }
+}
+
+test "language changes keep the transfer and translate existing progress and errors" {
+    let m = shared("照片.zip")
+    let id = m.items[0].run
+    m.hear(.Traffic { id, peers: 2, sent: 1536, speed: 1024 })
+    m.on(.SetLanguage { language: .En })
+    assert m.items[0].status(0, m.language) == "2 peers · 1.5 KB sent · 1 KB/s"
+    m.on(.SetLanguage { language: .Es })
+    assert m.items[0].status(0, m.language) == "2 pares · 1,5 KB enviados · 1 KB/s"
+    assert m.items[0].run == id && m.items[0].name == "照片.zip"
+    m.hear(.Failed { id, message: .ReadFailed })
+    m.on(.SetLanguage { language: .Zh })
+    assert m.language.text(m.items[0].error) == "无法读取文件。"
+    assert m.items[0].status(0, m.language) == "连接失败"
 }

@@ -93,7 +93,9 @@ fn param(query: str, key: str) -> Option<str> {
 }
 
 /// A size as Brazilian Portuguese writes it: `1,5 MB`.
-pub fn size_text(value: u64) -> str {
+pub fn size_text(value: u64) -> str { format_size(value, true) }
+
+pub fn format_size(value: u64, decimal_comma: bool) -> str {
     let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
     let unit: u64 = 0
     let scale: u64 = 1
@@ -104,8 +106,9 @@ pub fn size_text(value: u64) -> str {
     let whole = value / scale
     let tenths = ((value % scale) * 10 + scale / 2) / scale
     if tenths == 10 { whole += 1; tenths = 0 }
-    let s = if whole >= 1000 { "${whole / 1000}.${pad3(whole % 1000)}" } else { "$whole" }
-    if tenths > 0 { s.push(",$tenths") }
+    let (grouping, decimal) = if decimal_comma { (".", ",") } else { (",", ".") }
+    let s = if whole >= 1000 { "${whole / 1000}$grouping${pad3(whole % 1000)}" } else { "$whole" }
+    if tenths > 0 { s.push("$decimal$tenths") }
     "$s ${units[unit]}"
 }
 
