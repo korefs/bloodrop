@@ -36,7 +36,9 @@ if (-not (Test-Path $tls)) {
     Invoke-WebRequest "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$tlsVersion/mbedtls-$tlsVersion.tar.bz2" -OutFile $archive -UseBasicParsing
     $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
     if ($hash -ne $tlsSha256) { Remove-Item $archive; throw "Mbed TLS has an unexpected SHA-256: $hash" }
-    Invoke-Tool "$env:SystemRoot\System32\tar.exe" @('-xf', $archive, '-C', $work)
+    # CMake unpacks it: the tar.exe of older Windows has no bzip2 of its own and can hang on a .tar.bz2.
+    Push-Location $work
+    try { Invoke-Tool cmake @('-E', 'tar', 'xf', $archive) } finally { Pop-Location }
 }
 if (-not (Test-Path (Join-Path $rtc '.git'))) {
     Invoke-Tool git @('clone', '--quiet', '--filter=blob:none', '--no-checkout', 'https://github.com/paullouisageneau/libdatachannel.git', $rtc)
